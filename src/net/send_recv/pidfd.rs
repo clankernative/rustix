@@ -820,6 +820,168 @@ mod tests {
         assert_eq!(peer.read(&mut byte).unwrap(), 0, "owned endpoint leaked");
     }
 
+    fn test_command_for(
+        executable: &std::path::Path,
+        target: Option<&std::ffi::OsStr>,
+        runner: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+    ) -> std::io::Result<std::process::Command> {
+        let configured = match target {
+            Some(target) => {
+                let target = target.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid test target")
+                })?;
+                if target.is_empty()
+                    || !target.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid test target",
+                    ));
+                }
+                let target = target.to_ascii_uppercase().replace(['-', '.'], "_");
+                runner(&format!("CARGO_TARGET_{target}_RUNNER"))
+            }
+            None => None,
+        };
+        match configured {
+            Some(configured) => {
+                let configured = configured.to_str().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid test runner")
+                })?;
+                // Cargo's environment runner is a space-separated program and
+                // arguments, not a shell command. Keep the sysroot arguments
+                // before the actual guest executable on singleton re-exec too.
+                let mut parts = configured.split_ascii_whitespace();
+                let program = parts.next().filter(|program| !program.contains('\0'));
+                let program = program.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty test runner")
+                })?;
+                let mut command = std::process::Command::new(program);
+                for argument in parts {
+                    if argument.contains('\0') {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "invalid test runner argument",
+                        ));
+                    }
+                    command.arg(argument);
+                }
+                command.arg(executable);
+                Ok(command)
+            }
+            None => Ok(std::process::Command::new(executable)),
+        }
+    }
+
+    fn reexec_test_command() -> std::io::Result<std::process::Command> {
+        test_command_for(
+            &std::env::current_exe()?,
+            std::env::var_os("CARGO_BUILD_TARGET").as_deref(),
+            |key| std::env::var_os(key),
+        )
+    }
+
+    #[test]
+    fn singleton_reexec_preserves_the_configured_runner_and_child_arguments() {
+        use std::ffi::{OsStr, OsString};
+        use std::path::Path;
+        let executable = Path::new("/fixture/guest-test");
+        let native = test_command_for(executable, None, |_| panic!("unexpected lookup")).unwrap();
+        assert_eq!(native.get_program(), executable.as_os_str());
+        assert_eq!(native.get_args().count(), 0);
+        let unconfigured = test_command_for(executable, Some(OsStr::new("native-target")), |key| {
+            assert_eq!(key, "CARGO_TARGET_NATIVE_TARGET_RUNNER");
+            None
+        })
+        .unwrap();
+        assert_eq!(unconfigured.get_program(), executable.as_os_str());
+        let mut emulated = test_command_for(
+            executable,
+            Some(OsStr::new("arm-unknown-linux-gnueabihf")),
+            |key| {
+                assert_eq!(key, "CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_RUNNER");
+                Some(OsString::from("/fixture/qemu-arm -L /fixture/sysroot"))
+            },
+        )
+        .unwrap();
+        emulated.args([
+            "--exact",
+            "fixture::case",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        assert_eq!(emulated.get_program(), OsStr::new("/fixture/qemu-arm"));
+        assert!(emulated.get_args().eq([
+            "-L",
+            "/fixture/sysroot",
+            "/fixture/guest-test",
+            "--exact",
+            "fixture::case",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(OsStr::new)));
+    }
+
+    #[test]
+    fn singleton_reexec_rejects_invalid_config_without_native_fallback() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::Path;
+        let executable = Path::new("/fixture/guest-test");
+        for target in [
+            OsString::from(""),
+            OsString::from("target/other"),
+            OsString::from_vec(vec![255]),
+        ] {
+            assert!(
+                test_command_for(executable, Some(&target), |_| panic!("unexpected lookup"))
+                    .is_err()
+            );
+        }
+        for configured in ["", " \t ", "qemu\0bad", "qemu -L bad\0argument"] {
+            assert!(
+                test_command_for(executable, Some(OsStr::new("arm-linux")), |_| Some(
+                    configured.into()
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            test_command_for(executable, Some(OsStr::new("arm-linux")), |_| Some(
+                OsString::from_vec(vec![255])
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn both_actual_singleton_launchers_use_the_same_runner_builder() {
+        let source = include_str!("pidfd.rs");
+        for (start, end) in [
+            (
+                "\n    fn retained_case_child(",
+                "\n    fn retained_probe_open(",
+            ),
+            ("\n    fn isolated_fixture(", "\n    fn kernel_fixture("),
+        ] {
+            let body = source
+                .split_once(start)
+                .unwrap()
+                .1
+                .split_once(end)
+                .unwrap()
+                .0;
+            assert_eq!(body.matches("reexec_test_command()").count(), 1);
+            assert!(!body.contains("Command::new"));
+            assert!(!body.contains("current_exe"));
+        }
+    }
+
     fn retained_case_child(case: &str, kernel: bool) -> bool {
         const MARKER: &str = "RUSTIX_RETAINED_RECEIVE_CASE";
         if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(case)) {
@@ -827,7 +989,8 @@ mod tests {
         }
         // Create descriptors only in the post-exec singleton child, so another
         // parallel test's process spawn cannot inherit a probe before exec.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = reexec_test_command()
+            .unwrap()
             .env(MARKER, case)
             .args(["--exact", case, "--nocapture", "--test-threads=1"])
             .stdin(std::process::Stdio::null())
@@ -1514,7 +1677,7 @@ mod tests {
     }
 
     fn isolated_fixture(case: &str, variable: &str) -> std::process::ExitStatus {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         use std::time::{Duration, Instant};
         struct Child(std::process::Child);
         impl Drop for Child {
@@ -1526,7 +1689,8 @@ mod tests {
             }
         }
         let mut child = Child(
-            Command::new(std::env::current_exe().unwrap())
+            reexec_test_command()
+                .unwrap()
                 .args([
                     "--exact",
                     case,
