@@ -68,7 +68,7 @@ jobs:
             (fromjson? // .) | if type == "object" then
               if .reason == "build-script-executed" and .package_id == $package then
                 .cfgs[] | select(. == "linux_raw" or . == "libc") | "RUSTIX_SELECTED_BACKEND " + .
-              elif .reason == "compiler-artifact" and .package_id == $package and .profile.test == true and (.executable | type) == "string" then
+              elif .reason == "compiler-artifact" and .package_id == $package and .profile.test == true and .target.name == "rustix" and .target.kind == ["lib"] and (.executable | type) == "string" then
                 "RUSTIX_SELECTED_TEST_EXE " + .executable
               elif .reason == "compiler-message" then .message.rendered // empty
               else empty end
@@ -97,9 +97,20 @@ jobs:
           sed -n 's/^RUSTIX_SELECTED_TEST_EXE //p' "$EVIDENCE/module.log" > "$EVIDENCE/selected-executable.txt"
           test "$(wc -l < "$EVIDENCE/selected-executable.txt")" -eq 1
           executable="$(cat "$EVIDENCE/selected-executable.txt")"
-          case "$executable" in "$CARGO_TARGET_DIR"/debug/deps/rustix-*) ;; *) exit 1 ;; esac
-          test -f "$executable"
-          test ! -L "$executable"
+          # Cargo 1.100 may place this actual lib-test artifact below debug/build.
+          # Bind the emitted local-package/lib/test artifact, not a guessed layout.
+          python3 - "$CARGO_TARGET_DIR" "$executable" <<'PY_EXECUTABLE'
+          import os, pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          selected = pathlib.Path(sys.argv[2])
+          assert root.is_absolute() and selected.is_absolute()
+          assert root.resolve(strict=True) == root
+          assert selected.resolve(strict=True) == selected
+          selected.relative_to(root)
+          assert stat.S_ISREG(selected.stat().st_mode) and os.access(selected, os.X_OK)
+          with selected.open('rb') as stream:
+              assert stream.read(4) == b'\x7fELF'
+          PY_EXECUTABLE
           cp "$executable" "$EVIDENCE/selected-unit-executable"
           chmod 600 "$EVIDENCE/selected-unit-executable"
           sha256sum "$EVIDENCE/selected-unit-executable" > "$EVIDENCE/selected-executable-sha256.txt"
