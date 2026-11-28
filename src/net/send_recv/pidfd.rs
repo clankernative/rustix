@@ -982,6 +982,53 @@ mod tests {
         }
     }
 
+    fn retained_child_failure(stderr: &[u8]) -> (Option<u32>, &'static str) {
+        // Only closed test metadata. Never copy foreign text, argv or the
+        // environment into a failed parent assertion. Last location skips
+        // deliberately caught earlier panics in the same singleton fixture.
+        let text = String::from_utf8_lossy(stderr);
+        let location = text.lines().rev().find_map(|line| {
+            let tail = line.split_once("src/net/send_recv/pidfd.rs:")?.1;
+            let digits = tail.split(|ch: char| !ch.is_ascii_digit()).next()?;
+            digits.parse::<u32>().ok()
+        });
+        let category = if text.contains("fatal runtime error: failed to initiate panic") {
+            "unwind_setup"
+        } else if text.contains("assertion `left == right` failed")
+            || text.contains("assertion failed: `(left == right)`")
+        {
+            "equality"
+        } else if text.contains("called `Result::unwrap()` on an `Err`") {
+            "unwrap"
+        } else if text.contains("assertion failed") {
+            "assertion"
+        } else {
+            "unknown"
+        };
+        (location, category)
+    }
+
+    #[test]
+    fn singleton_failure_metadata_excludes_raw_child_text() {
+        assert_eq!(
+            retained_child_failure(b"foreign private text"),
+            (None, "unknown")
+        );
+        assert_eq!(
+            retained_child_failure(b"src/other.rs:123:4 arbitrary"),
+            (None, "unknown")
+        );
+        assert_eq!(
+            retained_child_failure(b"src/net/send_recv/pidfd.rs:not-a-number"),
+            (None, "unknown")
+        );
+        assert_eq!(retained_child_failure(b"src/net/send_recv/pidfd.rs:7:2 caught\nassertion failed: `(left == right)` src/net/send_recv/pidfd.rs:19:3 foreign"), (Some(19), "equality"));
+        assert_eq!(
+            retained_child_failure(b"fatal runtime error: failed to initiate panic"),
+            (None, "unwind_setup")
+        );
+    }
+
     fn retained_case_child(case: &str, kernel: bool) -> bool {
         const MARKER: &str = "RUSTIX_RETAINED_RECEIVE_CASE";
         if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(case)) {
@@ -1000,7 +1047,12 @@ mod tests {
         if kernel && output.status.code() == Some(UNSUPPORTED_FIXTURE_EXIT) {
             kernel_outcome(label, "UNSUPPORTED SO_PASSPIDFD NOPROTOOPT");
         } else {
-            assert!(output.status.success());
+            assert!(
+                output.status.success(),
+                "isolated pidfd singleton failed: exit {:?}, closed metadata {:?}",
+                output.status.code(),
+                retained_child_failure(&output.stderr),
+            );
             let stdout = std::str::from_utf8(&output.stdout).unwrap();
             assert_eq!(
                 stdout
