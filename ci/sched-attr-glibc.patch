@@ -1,0 +1,15 @@
+QEMU libc-header compatibility. Adapted from upstream feature guard:
+https://github.com/qemu/qemu/commit/27a8d899c7a100fd5aa040a8b993bb257687c393
+
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -361,3 +361,4 @@
+           unsigned long *, user_mask_ptr);
+-/* sched_attr is not defined in glibc */
++/* Older libc headers may not provide the scheduling attributes. */
++#ifndef SCHED_ATTR_SIZE_VER0
+ struct sched_attr {
+@@ -374,2 +375,3 @@
+ };
++#endif
+ #define __NR_sys_sched_getattr __NR_sched_getattr

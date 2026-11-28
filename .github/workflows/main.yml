@@ -540,7 +540,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: ${{ runner.tool_cache }}/qemu
-        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched
+        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched-sched-attr
       if: matrix.target != '' && matrix.os == 'ubuntu-latest'
 
     - name: Install cross-compilation tools
@@ -587,6 +587,7 @@ jobs:
         patch -p1 < $GITHUB_WORKSPACE/ci/more-sockopts.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/pidfd-open.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/select-setsize.patch
+        patch -p1 < $GITHUB_WORKSPACE/ci/sched-attr-glibc.patch
         ./configure --target-list=${{ matrix.qemu_target }} --prefix=${{ runner.tool_cache }}/qemu --disable-tools --disable-slirp --disable-fdt --disable-capstone --disable-docs
         ninja -C build install
       if: matrix.qemu != '' && matrix.os == 'ubuntu-latest'
@@ -722,7 +723,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: ${{ runner.tool_cache }}/qemu
-        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched
+        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched-sched-attr
       if: matrix.target != '' && matrix.os == 'ubuntu-latest'
 
     - name: Install cross-compilation tools
@@ -769,6 +770,7 @@ jobs:
         patch -p1 < $GITHUB_WORKSPACE/ci/more-sockopts.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/pidfd-open.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/select-setsize.patch
+        patch -p1 < $GITHUB_WORKSPACE/ci/sched-attr-glibc.patch
         ./configure --target-list=${{ matrix.qemu_target }} --prefix=${{ runner.tool_cache }}/qemu --disable-tools --disable-slirp --disable-fdt --disable-capstone --disable-docs
         ninja -C build install
       if: matrix.qemu != '' && matrix.os == 'ubuntu-latest'
@@ -865,7 +867,7 @@ jobs:
     - uses: actions/cache@v4
       with:
         path: ${{ runner.tool_cache }}/qemu
-        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched
+        key: qemu-${{ matrix.target }}-${{ env.QEMU_BUILD_VERSION }}-patched-sched-attr
       if: matrix.target != '' && matrix.os == 'ubuntu-latest'
 
     - name: Install cross-compilation tools
@@ -912,6 +914,7 @@ jobs:
         patch -p1 < $GITHUB_WORKSPACE/ci/more-sockopts.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/pidfd-open.patch
         patch -p1 < $GITHUB_WORKSPACE/ci/select-setsize.patch
+        patch -p1 < $GITHUB_WORKSPACE/ci/sched-attr-glibc.patch
         ./configure --target-list=${{ matrix.qemu_target }} --prefix=${{ runner.tool_cache }}/qemu --disable-tools --disable-slirp --disable-fdt --disable-capstone --disable-docs
         ninja -C build install
       if: matrix.qemu != '' && matrix.os == 'ubuntu-latest'
