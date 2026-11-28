@@ -288,7 +288,16 @@ fn receive_control(
     {
         return Err(RecvPidfdError::SocketProfile);
     }
-    if !payload.iter().any(|slice| slice.len() != 0) {
+    if !payload.iter().any(|slice| {
+        #[cfg(feature = "std")]
+        {
+            slice.len() != 0
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            slice.as_slice().len() != 0
+        }
+    }) {
         return Err(RecvPidfdError::EmptyPayloadBuffer);
     }
     let (bytes, flags) = backend::net::syscalls::recvmsg_pidfd(
@@ -2048,6 +2057,7 @@ mod tests {
                 None,
             )
             .unwrap();
+            crate::net::send(&sender, b"q", SendFlags::empty()).unwrap();
             let mut empty = [];
             assert!(matches!(
                 recv_pidfd_rights_packet(
@@ -2057,6 +2067,43 @@ mod tests {
                 ),
                 Err(RecvPidfdError::EmptyPayloadBuffer)
             ));
+            assert!(matches!(
+                recv_pidfd_packet(&receiver, &mut [IoSliceMut::new(&mut empty)]),
+                Err(RecvPidfdError::EmptyPayloadBuffer)
+            ));
+            for profile in [
+                PidfdReceiveProfile::NoRights,
+                PidfdReceiveProfile::OneRight,
+                PidfdReceiveProfile::TwoRights,
+            ] {
+                for no_iov in [false, true] {
+                    let mut first = [];
+                    let mut second = [];
+                    let mut slices = [IoSliceMut::new(&mut first), IoSliceMut::new(&mut second)];
+                    let payload = if no_iov { &mut [][..] } else { &mut slices[..] };
+                    let mut attempt = PidfdReceiveAttempt::new();
+                    assert!(matches!(
+                        attempt.receive_once(&receiver, payload, profile),
+                        Err(RecvPidfdError::EmptyPayloadBuffer)
+                    ));
+                    assert!(attempt.take_validated_data().is_none());
+                    assert!(matches!(
+                        attempt.receive_once(
+                            &receiver,
+                            &mut [IoSliceMut::new(&mut bytes)],
+                            profile
+                        ),
+                        Err(RecvPidfdError::AttemptSpent)
+                    ));
+                }
+            }
+            // Every zero-capacity refusal precedes the receive. No attempt
+            // consumed this queued packet or closed the borrowed socket.
+            let mut queued = [0];
+            let (count, _) =
+                crate::net::recv(&receiver, &mut queued[..], RecvFlags::DONTWAIT).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(queued, [b'q']);
             assert_eq!(
                 sockopt::socket_type(&sender).unwrap(),
                 SocketType::SEQPACKET
