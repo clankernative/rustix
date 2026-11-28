@@ -159,7 +159,7 @@ impl PidfdReceiveAttempt {
         if !matches!(previous, ReceiveAttemptPhase::Fresh) {
             return Err(RecvPidfdError::AttemptSpent);
         }
-        let (bytes, flags) = receive_control(socket, payload, &mut self.control)?;
+        let (bytes, flags) = receive_control(socket.as_fd(), payload, &mut self.control)?;
         self.validate_received_data(bytes, flags, profile)
     }
 
@@ -274,16 +274,15 @@ pub fn recv_pidfd_packet<Fd: AsFd>(
     payload: &mut [IoSliceMut<'_>],
 ) -> Result<ReceivedPidfdPacket, RecvPidfdError> {
     let mut control = KernelPidfdControl::new();
-    let (bytes, flags) = receive_control(socket, payload, &mut control)?;
+    let (bytes, flags) = receive_control(socket.as_fd(), payload, &mut control)?;
     decode_packet(bytes, flags, &mut control)
 }
 
-fn receive_control<Fd: AsFd>(
-    socket: Fd,
+fn receive_control(
+    socket: BorrowedFd<'_>,
     payload: &mut [IoSliceMut<'_>],
     control: &mut KernelPidfdControl,
 ) -> Result<(usize, ReturnFlags), RecvPidfdError> {
-    let socket = socket.as_fd();
     if sockopt::socket_type(socket).map_err(RecvPidfdError::Io)? != SocketType::SEQPACKET
         || sockopt::socket_domain(socket).map_err(RecvPidfdError::Io)? != AddressFamily::UNIX
     {
@@ -325,7 +324,7 @@ pub fn recv_pidfd_rights_packet<Fd: AsFd>(
     expected: PidfdRightsCount,
 ) -> Result<ReceivedPidfdRightsPacket, RecvPidfdError> {
     let mut control = KernelPidfdControl::new();
-    let (bytes, flags) = receive_control(socket, payload, &mut control)?;
+    let (bytes, flags) = receive_control(socket.as_fd(), payload, &mut control)?;
     decode_rights_packet(bytes, flags, &mut control, expected)
 }
 
