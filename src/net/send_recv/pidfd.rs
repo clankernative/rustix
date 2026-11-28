@@ -4,7 +4,7 @@
 
 use super::{RecvFlags, ReturnFlags};
 use crate::backend::{self, c};
-use crate::fd::{AsFd, FromRawFd, OwnedFd};
+use crate::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use crate::io::{self, IoSliceMut};
 use crate::net::{sockopt, AddressFamily, SocketType};
 use core::fmt;
@@ -93,11 +93,126 @@ pub struct ReceivedPidfdRightsPacket {
     pub rights: ReceivedPidfdRights,
 }
 
+/// The only ancillary grammars admitted by a retained receive attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidfdReceiveProfile {
+    /// One PIDFD and credentials, with no transferred rights.
+    NoRights,
+    /// One PIDFD, credentials and exactly one transferred right.
+    OneRight,
+    /// One PIDFD, credentials and exactly two transferred rights.
+    TwoRights,
+}
+
+/// A complete strictly validated packet, with no authentication implied.
+pub enum ReceivedPidfdTransferPacket {
+    /// The no-rights grammar; unexpected rights were refused.
+    NoRights(ReceivedPidfdPacket),
+    /// The exact one- or two-right grammar selected before reception.
+    Rights(ReceivedPidfdRightsPacket),
+}
+
+/// One preinstalled, one-shot strict process/rights reception owner.
+///
+/// Unlike [`recv_pidfd_rights_packet`], this owner retains every recognized
+/// installed descriptor when validation fails or unwinds. Keep the whole
+/// attempt until any independent caller postchecks have finished. Early drop
+/// still closes its descriptors; this is resource custody, not authentication.
+/// No raw control buffer or individual-descriptor getter is exposed; only the
+/// complete validated packet can be moved out once.
+pub struct PidfdReceiveAttempt {
+    control: KernelPidfdControl,
+    phase: ReceiveAttemptPhase,
+}
+
+enum ReceiveAttemptPhase {
+    Fresh,
+    Refused,
+    Validated(ValidatedReceiveData),
+    Extracted,
+}
+
+impl PidfdReceiveAttempt {
+    /// Construct empty resource storage before any socket or descriptor work.
+    pub fn new() -> Self {
+        Self {
+            control: KernelPidfdControl::new(),
+            phase: ReceiveAttemptPhase::Fresh,
+        }
+    }
+
+    /// Spend the attempt before the same strict, single nonblocking receive.
+    ///
+    /// All failures, including an unsent `EAGAIN`, permanently refuse this
+    /// attempt. A consumed packet is never retried. Payload and ancillary
+    /// validation use the same strict grammar as [`recv_pidfd_packet`] or
+    /// [`recv_pidfd_rights_packet`] for the selected closed profile, but
+    /// descriptors remain inside this owner during every fallible check and
+    /// on error. The no-rights profile also retains its actual PIDFD on refusal.
+    pub fn receive_once<Fd: AsFd>(
+        &mut self,
+        socket: Fd,
+        payload: &mut [IoSliceMut<'_>],
+        profile: PidfdReceiveProfile,
+    ) -> Result<(), RecvPidfdError> {
+        let previous = core::mem::replace(&mut self.phase, ReceiveAttemptPhase::Refused);
+        if !matches!(previous, ReceiveAttemptPhase::Fresh) {
+            return Err(RecvPidfdError::AttemptSpent);
+        }
+        let (bytes, flags) = receive_control(socket, payload, &mut self.control)?;
+        self.validate_received_data(bytes, flags, profile)
+    }
+
+    fn validate_received_data(
+        &mut self,
+        bytes: usize,
+        flags: ReturnFlags,
+        profile: PidfdReceiveProfile,
+    ) -> Result<(), RecvPidfdError> {
+        self.phase = ReceiveAttemptPhase::Refused;
+        let validated = validate_receive_packet(bytes, flags, &self.control, profile)?;
+        self.phase = ReceiveAttemptPhase::Validated(validated);
+        Ok(())
+    }
+
+    /// Move the complete successfully validated packet exactly once.
+    ///
+    /// This performs only private ownership/phase moves: no syscall,
+    /// allocation, validation or callback. Install the whole returned packet
+    /// in the caller's same outer resource owner before fallible native work.
+    /// A failed or repeated extraction returns `None` and cannot restore a
+    /// refused attempt. Remaining control storage stays owned until later drop.
+    pub fn take_validated_data(&mut self) -> Option<ReceivedPidfdTransferPacket> {
+        match core::mem::replace(&mut self.phase, ReceiveAttemptPhase::Refused) {
+            ReceiveAttemptPhase::Validated(validated) => {
+                let packet = take_received_packet(&mut self.control, validated);
+                self.phase = ReceiveAttemptPhase::Extracted;
+                Some(packet)
+            }
+            _ => None,
+        }
+    }
+
+    /// Permanently deny extraction/reception without releasing owned resources.
+    /// The outer caller uses this after its own independent failure or unwind.
+    pub fn refuse(&mut self) {
+        self.phase = ReceiveAttemptPhase::Refused;
+    }
+}
+
+impl Default for PidfdReceiveAttempt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Reception or strict ancillary validation failed. Validation errors may
 /// follow a consumed packet; they must not be treated as an unconsumed retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecvPidfdError {
+    /// A retained reception attempt was already spent or refused.
+    AttemptSpent,
     /// A socket or descriptor operation failed.
     Io(io::Errno),
     /// The borrowed descriptor was not a Unix sequence-packet socket.
@@ -158,6 +273,16 @@ pub fn recv_pidfd_packet<Fd: AsFd>(
     socket: Fd,
     payload: &mut [IoSliceMut<'_>],
 ) -> Result<ReceivedPidfdPacket, RecvPidfdError> {
+    let mut control = KernelPidfdControl::new();
+    let (bytes, flags) = receive_control(socket, payload, &mut control)?;
+    decode_packet(bytes, flags, &mut control)
+}
+
+fn receive_control<Fd: AsFd>(
+    socket: Fd,
+    payload: &mut [IoSliceMut<'_>],
+    control: &mut KernelPidfdControl,
+) -> Result<(usize, ReturnFlags), RecvPidfdError> {
     let socket = socket.as_fd();
     if sockopt::socket_type(socket).map_err(RecvPidfdError::Io)? != SocketType::SEQPACKET
         || sockopt::socket_domain(socket).map_err(RecvPidfdError::Io)? != AddressFamily::UNIX
@@ -167,15 +292,14 @@ pub fn recv_pidfd_packet<Fd: AsFd>(
     if !payload.iter().any(|slice| slice.len() != 0) {
         return Err(RecvPidfdError::EmptyPayloadBuffer);
     }
-    let mut control = KernelPidfdControl::new();
     let (bytes, flags) = backend::net::syscalls::recvmsg_pidfd(
         socket,
         payload,
-        &mut control,
+        control,
         RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
     )
     .map_err(RecvPidfdError::Io)?;
-    decode_packet(bytes, flags, &mut control)
+    Ok((bytes, flags))
 }
 
 /// Receive one nonempty AF_UNIX SOCK_SEQPACKET packet with exactly one
@@ -200,23 +324,8 @@ pub fn recv_pidfd_rights_packet<Fd: AsFd>(
     payload: &mut [IoSliceMut<'_>],
     expected: PidfdRightsCount,
 ) -> Result<ReceivedPidfdRightsPacket, RecvPidfdError> {
-    let socket = socket.as_fd();
-    if sockopt::socket_type(socket).map_err(RecvPidfdError::Io)? != SocketType::SEQPACKET
-        || sockopt::socket_domain(socket).map_err(RecvPidfdError::Io)? != AddressFamily::UNIX
-    {
-        return Err(RecvPidfdError::SocketProfile);
-    }
-    if !payload.iter().any(|slice| slice.len() != 0) {
-        return Err(RecvPidfdError::EmptyPayloadBuffer);
-    }
     let mut control = KernelPidfdControl::new();
-    let (bytes, flags) = backend::net::syscalls::recvmsg_pidfd(
-        socket,
-        payload,
-        &mut control,
-        RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC,
-    )
-    .map_err(RecvPidfdError::Io)?;
+    let (bytes, flags) = receive_control(socket, payload, &mut control)?;
     decode_rights_packet(bytes, flags, &mut control, expected)
 }
 
@@ -344,6 +453,21 @@ impl KernelPidfdControl {
         // consumed, so neither the guard nor another parse can close it again.
         unsafe { OwnedFd::from_raw_fd(raw) }
     }
+
+    fn descriptor_cloexec(&self, offset: usize) -> Result<(), RecvPidfdError> {
+        let raw = self.integer(offset);
+        // SAFETY: Only the private validator calls this after proving a
+        // complete nonnegative installed kernel descriptor in this slot. This
+        // shared borrow cannot outlive or move the owning control storage.
+        let descriptor = unsafe { BorrowedFd::borrow_raw(raw) };
+        if !io::fcntl_getfd(descriptor)
+            .map_err(RecvPidfdError::Io)?
+            .contains(io::FdFlags::CLOEXEC)
+        {
+            return Err(RecvPidfdError::DescriptorNotCloexec);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for KernelPidfdControl {
@@ -398,105 +522,11 @@ fn decode_packet(
     flags: ReturnFlags,
     control: &mut KernelPidfdControl,
 ) -> Result<ReceivedPidfdPacket, RecvPidfdError> {
-    let mut issue = if flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) {
-        Some(RecvPidfdError::Truncated)
-    } else if bytes == 0 {
-        Some(RecvPidfdError::ClosedOrEmptyPacket)
-    } else {
-        None
-    };
-    let mut cursor = 0;
-    let mut process = None;
-    let mut process_count = 0;
-    let mut identity = None;
-    let mut credentials_count = 0;
-    loop {
-        let record = match control.record(cursor) {
-            Ok(Some(record)) => record,
-            Ok(None) => break,
-            Err(error) => {
-                issue.get_or_insert(error);
-                break;
-            }
-        };
-        cursor = record.next;
-        if record.level != SOL_SOCKET {
-            issue.get_or_insert(RecvPidfdError::UnexpectedAncillary);
-            continue;
-        }
-        match record.kind {
-            SCM_PIDFD => {
-                process_count += 1;
-                if process_count > 1 {
-                    issue.get_or_insert(RecvPidfdError::DuplicateProcess);
-                }
-                if record.length != size_of::<i32>() {
-                    issue.get_or_insert(RecvPidfdError::MalformedAncillary);
-                    continue;
-                }
-                let raw = control.integer(record.payload);
-                if raw >= 0 {
-                    process = Some(record.payload);
-                } else if let Some(errno) =
-                    raw.checked_neg().filter(|errno| (1..=4095).contains(errno))
-                {
-                    issue.get_or_insert(RecvPidfdError::SenderUnavailable(
-                        io::Errno::from_raw_os_error(errno),
-                    ));
-                } else {
-                    issue.get_or_insert(RecvPidfdError::MalformedAncillary);
-                }
-            }
-            SCM_CREDENTIALS => {
-                credentials_count += 1;
-                if credentials_count > 1 {
-                    issue.get_or_insert(RecvPidfdError::DuplicateCredentials);
-                }
-                if record.length != size_of::<RawUCred>() {
-                    issue.get_or_insert(RecvPidfdError::MalformedCredentials);
-                    continue;
-                }
-                // SAFETY: Exact-size initialized integer fields, no NonZero or
-                // UCred bit-pattern invariant. Validation follows this read.
-                let raw = unsafe {
-                    control
-                        .storage
-                        .bytes
-                        .as_ptr()
-                        .add(record.payload)
-                        .cast::<RawUCred>()
-                        .read_unaligned()
-                };
-                match credentials(raw) {
-                    Ok(value) => identity = Some(value),
-                    Err(error) => {
-                        issue.get_or_insert(error);
-                    }
-                }
-            }
-            _ => {
-                issue.get_or_insert(RecvPidfdError::UnexpectedAncillary);
-            }
-        }
+    let validated = validate_receive_packet(bytes, flags, control, PidfdReceiveProfile::NoRights)?;
+    match take_received_packet(control, validated) {
+        ReceivedPidfdTransferPacket::NoRights(packet) => Ok(packet),
+        ReceivedPidfdTransferPacket::Rights(_) => unreachable!("validated no-rights profile"),
     }
-    if let Some(error) = issue {
-        return Err(error);
-    }
-    let process = process.ok_or(RecvPidfdError::MissingProcess)?;
-    let identity = identity.ok_or(RecvPidfdError::MissingCredentials)?;
-    let process = control.take_descriptor(process);
-    if !io::fcntl_getfd(&process)
-        .map_err(RecvPidfdError::Io)?
-        .contains(io::FdFlags::CLOEXEC)
-    {
-        return Err(RecvPidfdError::DescriptorNotCloexec);
-    }
-    Ok(ReceivedPidfdPacket {
-        bytes,
-        flags,
-        process,
-        credentials: identity,
-    })
 }
 
 // Uses only the existing private kernel-owned control guard. No caller bytes
@@ -507,6 +537,37 @@ fn decode_rights_packet(
     control: &mut KernelPidfdControl,
     expected: PidfdRightsCount,
 ) -> Result<ReceivedPidfdRightsPacket, RecvPidfdError> {
+    let profile = match expected {
+        PidfdRightsCount::One => PidfdReceiveProfile::OneRight,
+        PidfdRightsCount::Two => PidfdReceiveProfile::TwoRights,
+    };
+    let validated = validate_receive_packet(bytes, flags, control, profile)?;
+    match take_received_packet(control, validated) {
+        ReceivedPidfdTransferPacket::Rights(packet) => Ok(packet),
+        ReceivedPidfdTransferPacket::NoRights(_) => unreachable!("validated rights profile"),
+    }
+}
+
+struct ValidatedReceiveData {
+    bytes: usize,
+    flags: ReturnFlags,
+    process: usize,
+    identity: KernelCredentialsData,
+    rights: ValidatedRightsSlots,
+}
+
+enum ValidatedRightsSlots {
+    NoRights,
+    One(usize),
+    Two([usize; 2]),
+}
+
+fn validate_receive_packet(
+    bytes: usize,
+    flags: ReturnFlags,
+    control: &KernelPidfdControl,
+    profile: PidfdReceiveProfile,
+) -> Result<ValidatedReceiveData, RecvPidfdError> {
     let mut issue = if flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) {
         Some(RecvPidfdError::Truncated)
     } else if bytes == 0 {
@@ -582,6 +643,14 @@ fn decode_rights_packet(
                 }
             }
             SCM_RIGHTS => {
+                let expected = match profile {
+                    PidfdReceiveProfile::NoRights => {
+                        issue.get_or_insert(RecvPidfdError::UnexpectedAncillary);
+                        continue;
+                    }
+                    PidfdReceiveProfile::OneRight => PidfdRightsCount::One,
+                    PidfdReceiveProfile::TwoRights => PidfdRightsCount::Two,
+                };
                 rights_count += 1;
                 if rights_count > 1 || record.length != expected.count() * size_of::<i32>() {
                     issue.get_or_insert(RecvPidfdError::RightsCountMismatch);
@@ -606,49 +675,68 @@ fn decode_rights_packet(
     }
     let process = process.ok_or(RecvPidfdError::MissingProcess)?;
     let identity = identity.ok_or(RecvPidfdError::MissingCredentials)?;
-    let first = rights[0].ok_or(RecvPidfdError::RightsCountMismatch)?;
-    if rights_count != 1 {
-        return Err(RecvPidfdError::RightsCountMismatch);
-    }
-    let second = match expected {
-        PidfdRightsCount::One => None,
-        PidfdRightsCount::Two => Some(rights[1].ok_or(RecvPidfdError::RightsCountMismatch)?),
+    let rights = match profile {
+        PidfdReceiveProfile::NoRights => ValidatedRightsSlots::NoRights,
+        PidfdReceiveProfile::OneRight | PidfdReceiveProfile::TwoRights => {
+            let first = rights[0].ok_or(RecvPidfdError::RightsCountMismatch)?;
+            if rights_count != 1 {
+                return Err(RecvPidfdError::RightsCountMismatch);
+            }
+            match profile {
+                PidfdReceiveProfile::TwoRights => ValidatedRightsSlots::Two([
+                    first,
+                    rights[1].ok_or(RecvPidfdError::RightsCountMismatch)?,
+                ]),
+                _ => ValidatedRightsSlots::One(first),
+            }
+        }
     };
-    let process = control.take_descriptor(process);
-    if !io::fcntl_getfd(&process)
-        .map_err(RecvPidfdError::Io)?
-        .contains(io::FdFlags::CLOEXEC)
-    {
-        return Err(RecvPidfdError::DescriptorNotCloexec);
-    }
-    let rights = match second {
-        None => ReceivedPidfdRights::One(control.take_descriptor(first)),
-        Some(second) => ReceivedPidfdRights::Two([
-            control.take_descriptor(first),
-            control.take_descriptor(second),
-        ]),
-    };
-    let descriptors: &[OwnedFd] = match &rights {
-        ReceivedPidfdRights::One(fd) => core::slice::from_ref(fd),
-        ReceivedPidfdRights::Two(fds) => fds,
-    };
-    for descriptor in descriptors {
-        if !io::fcntl_getfd(descriptor)
-            .map_err(RecvPidfdError::Io)?
-            .contains(io::FdFlags::CLOEXEC)
-        {
-            return Err(RecvPidfdError::DescriptorNotCloexec);
+    control.descriptor_cloexec(process)?;
+    match rights {
+        ValidatedRightsSlots::NoRights => {}
+        ValidatedRightsSlots::One(first) => control.descriptor_cloexec(first)?,
+        ValidatedRightsSlots::Two([first, second]) => {
+            control.descriptor_cloexec(first)?;
+            control.descriptor_cloexec(second)?;
         }
     }
-    Ok(ReceivedPidfdRightsPacket {
-        packet: ReceivedPidfdPacket {
-            bytes,
-            flags,
-            process,
-            credentials: identity,
-        },
+    Ok(ValidatedReceiveData {
+        bytes,
+        flags,
+        process,
+        identity,
         rights,
     })
+}
+
+fn take_received_packet(
+    control: &mut KernelPidfdControl,
+    validated: ValidatedReceiveData,
+) -> ReceivedPidfdTransferPacket {
+    let packet = ReceivedPidfdPacket {
+        bytes: validated.bytes,
+        flags: validated.flags,
+        process: control.take_descriptor(validated.process),
+        credentials: validated.identity,
+    };
+    match validated.rights {
+        ValidatedRightsSlots::NoRights => ReceivedPidfdTransferPacket::NoRights(packet),
+        ValidatedRightsSlots::One(first) => {
+            ReceivedPidfdTransferPacket::Rights(ReceivedPidfdRightsPacket {
+                packet,
+                rights: ReceivedPidfdRights::One(control.take_descriptor(first)),
+            })
+        }
+        ValidatedRightsSlots::Two([first, second]) => {
+            ReceivedPidfdTransferPacket::Rights(ReceivedPidfdRightsPacket {
+                packet,
+                rights: ReceivedPidfdRights::Two([
+                    control.take_descriptor(first),
+                    control.take_descriptor(second),
+                ]),
+            })
+        }
+    }
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -722,6 +810,301 @@ mod tests {
     fn closed(mut peer: UnixStream) {
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).unwrap(), 0, "owned endpoint leaked");
+    }
+
+    fn retained_case_child(case: &str, kernel: bool) -> bool {
+        const MARKER: &str = "RUSTIX_RETAINED_RECEIVE_CASE";
+        if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(case)) {
+            return true;
+        }
+        // Create descriptors only in the post-exec singleton child, so another
+        // parallel test's process spawn cannot inherit a probe before exec.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(MARKER, case)
+            .args(["--exact", case, "--nocapture", "--test-threads=1"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let label = case.rsplit("::").next().unwrap();
+        if kernel && output.status.code() == Some(UNSUPPORTED_FIXTURE_EXIT) {
+            kernel_outcome(label, "UNSUPPORTED SO_PASSPIDFD NOPROTOOPT");
+        } else {
+            assert!(output.status.success());
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            assert_eq!(
+                stdout
+                    .lines()
+                    .filter(|line| *line == format!("test {case} ... ok"))
+                    .count(),
+                1
+            );
+            assert!(stdout.contains("1 passed; 0 failed; 0 ignored"));
+            if kernel {
+                kernel_outcome(label, "PASS");
+            }
+        }
+        false
+    }
+
+    fn retained_probe_open(peer: &mut UnixStream) {
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn retained_private_errors_and_unwind_keep_the_actual_control_until_drop() {
+        const CASE: &str = "net::send_recv::pidfd::tests::retained_private_errors_and_unwind_keep_the_actual_control_until_drop";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        for _ in 0..2 {
+            for profile in [
+                PidfdReceiveProfile::NoRights,
+                PidfdReceiveProfile::OneRight,
+                PidfdReceiveProfile::TwoRights,
+            ] {
+                for cut in 0..4 {
+                    let mut attempt = PidfdReceiveAttempt::new();
+                    let (process, process_peer) = endpoint();
+                    let mut peers = vec![process_peer];
+                    if cut == 2 && profile == PidfdReceiveProfile::NoRights {
+                        io::fcntl_setfd(&process, io::FdFlags::empty()).unwrap();
+                    }
+                    owned_record(&mut attempt.control, SCM_PIDFD, process);
+                    credential_record(&mut attempt.control, 0);
+                    let count = match profile {
+                        PidfdReceiveProfile::NoRights => 0,
+                        PidfdReceiveProfile::OneRight => 1,
+                        PidfdReceiveProfile::TwoRights => 2,
+                    };
+                    let mut descriptors = Vec::new();
+                    for index in 0..count {
+                        let (right, peer) = endpoint();
+                        if cut == 2 && index + 1 == count {
+                            io::fcntl_setfd(&right, io::FdFlags::empty()).unwrap();
+                        }
+                        peers.push(peer);
+                        descriptors.push(right);
+                    }
+                    if !descriptors.is_empty() {
+                        rights::owned_rights(&mut attempt.control, descriptors);
+                    }
+                    if cut == 1 {
+                        let (extra, peer) = endpoint();
+                        peers.push(peer);
+                        owned_record(&mut attempt.control, SCM_RIGHTS, extra);
+                    }
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let flags = if cut == 0 {
+                            ReturnFlags::TRUNC
+                        } else {
+                            ReturnFlags::empty()
+                        };
+                        let result = attempt.validate_received_data(1, flags, profile);
+                        if cut == 3 {
+                            std::panic::panic_any(73_u8);
+                        }
+                        result
+                    }));
+                    if cut == 3 {
+                        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                    } else {
+                        let error = result.unwrap().unwrap_err();
+                        assert_eq!(
+                            error,
+                            match cut {
+                                0 => RecvPidfdError::Truncated,
+                                1 if count == 0 => RecvPidfdError::UnexpectedAncillary,
+                                1 => RecvPidfdError::RightsCountMismatch,
+                                _ => RecvPidfdError::DescriptorNotCloexec,
+                            }
+                        );
+                    }
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    attempt.refuse();
+                    // Reused extraction permanently refuses but never clears
+                    // already acquired resources, even after a caller unwind.
+                    assert!(attempt.take_validated_data().is_none());
+                    assert!(attempt.take_validated_data().is_none());
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    drop(attempt);
+                    for peer in peers {
+                        closed(peer);
+                    }
+                }
+            }
+        }
+        let mut fresh = PidfdReceiveAttempt::new();
+        assert!(fresh.take_validated_data().is_none());
+        let (socket, _) = endpoint();
+        assert!(matches!(
+            fresh.receive_once(
+                socket,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights
+            ),
+            Err(RecvPidfdError::AttemptSpent)
+        ));
+    }
+
+    #[test]
+    fn actual_retained_no_rights_keeps_descriptor_zero_and_spends_extraction_once() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_retained_no_rights_keeps_descriptor_zero_and_spends_extraction_once";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some((sender, receiver)) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        crate::net::send(&sender, b"x", SendFlags::empty()).unwrap();
+        let mut attempt = PidfdReceiveAttempt::new();
+        // SAFETY: Only this post-exec singleton child owns the parent's explicit
+        // null stdin, and no other case or caller can use descriptor zero.
+        assert_eq!(unsafe { libc::close(0) }, 0);
+        attempt
+            .receive_once(
+                &receiver,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights,
+            )
+            .unwrap();
+        let packet = attempt.take_validated_data().unwrap();
+        let ReceivedPidfdTransferPacket::NoRights(packet) = packet else {
+            panic!("wrong retained profile")
+        };
+        assert_eq!(packet.process.as_raw_fd(), 0);
+        assert!(attempt.take_validated_data().is_none());
+        assert!(io::fcntl_getfd(&packet.process)
+            .unwrap()
+            .contains(io::FdFlags::CLOEXEC));
+        drop(attempt);
+        assert!(io::fcntl_getfd(&packet.process).is_ok());
+        drop(packet);
+    }
+
+    #[test]
+    fn actual_retained_wrong_profile_keeps_received_right_until_later_drop() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_retained_wrong_profile_keeps_received_right_until_later_drop";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some((sender, receiver)) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        let (right, mut peer) = endpoint();
+        send_rights(&sender, &right, b"x");
+        drop(right);
+        let mut attempt = PidfdReceiveAttempt::new();
+        assert!(matches!(
+            attempt.receive_once(
+                &receiver,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights
+            ),
+            Err(RecvPidfdError::UnexpectedAncillary)
+        ));
+        retained_probe_open(&mut peer);
+        assert!(attempt.take_validated_data().is_none());
+        retained_probe_open(&mut peer);
+        drop(attempt);
+        closed(peer);
+    }
+
+    #[test]
+    fn actual_retained_all_three_profiles_transfer_once_without_early_cleanup() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_retained_all_three_profiles_transfer_once_without_early_cleanup";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some(probe) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        drop(probe);
+        for _ in 0..2 {
+            for profile in [
+                PidfdReceiveProfile::NoRights,
+                PidfdReceiveProfile::OneRight,
+                PidfdReceiveProfile::TwoRights,
+            ] {
+                let (sender, receiver) = sockets().expect("socket capability changed");
+                let count = match profile {
+                    PidfdReceiveProfile::NoRights => 0,
+                    PidfdReceiveProfile::OneRight => 1,
+                    PidfdReceiveProfile::TwoRights => 2,
+                };
+                let mut peers = Vec::new();
+                let descriptors = (0..count)
+                    .map(|_| {
+                        let (fd, peer) = endpoint();
+                        peers.push(peer);
+                        fd
+                    })
+                    .collect::<Vec<_>>();
+                if count == 0 {
+                    crate::net::send(&sender, b"x", SendFlags::empty()).unwrap();
+                } else {
+                    rights::send_many(&sender, &descriptors, b"x");
+                }
+                drop(descriptors);
+                let mut attempt = PidfdReceiveAttempt::new();
+                attempt
+                    .receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], profile)
+                    .unwrap();
+                for peer in &mut peers {
+                    retained_probe_open(peer);
+                }
+                let packet = attempt.take_validated_data().unwrap();
+                let actual_count = match &packet {
+                    ReceivedPidfdTransferPacket::NoRights(_) => 0,
+                    ReceivedPidfdTransferPacket::Rights(packet) => match &packet.rights {
+                        ReceivedPidfdRights::One(_) => 1,
+                        ReceivedPidfdRights::Two(_) => 2,
+                    },
+                };
+                assert_eq!(actual_count, count);
+                assert!(attempt.take_validated_data().is_none());
+                assert!(matches!(
+                    attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], profile),
+                    Err(RecvPidfdError::AttemptSpent)
+                ));
+                attempt.refuse();
+                drop(attempt);
+                for peer in &mut peers {
+                    retained_probe_open(peer);
+                }
+                drop(packet);
+                for peer in peers {
+                    closed(peer);
+                }
+            }
+        }
+        let (sender, receiver) = sockets().expect("socket capability changed");
+        let mut attempt = PidfdReceiveAttempt::new();
+        assert!(matches!(
+            attempt.receive_once(
+                &receiver,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights
+            ),
+            Err(RecvPidfdError::Io(io::Errno::AGAIN))
+        ));
+        crate::net::send(&sender, b"x", SendFlags::empty()).unwrap();
+        assert!(matches!(
+            attempt.receive_once(
+                &receiver,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights
+            ),
+            Err(RecvPidfdError::AttemptSpent)
+        ));
+        let untouched = recv_pidfd_packet(&receiver, &mut [IoSliceMut::new(&mut [0])]).unwrap();
+        assert_eq!(untouched.bytes, 1);
     }
 
     #[test]
@@ -1428,7 +1811,7 @@ mod tests {
     mod rights {
         use super::*;
 
-        fn owned_rights(control: &mut KernelPidfdControl, descriptors: Vec<OwnedFd>) {
+        pub(super) fn owned_rights(control: &mut KernelPidfdControl, descriptors: Vec<OwnedFd>) {
             let length = descriptors.len() * size_of::<i32>();
             // SAFETY: Only bounded integer-length ABI space is computed.
             let space = unsafe { c::CMSG_SPACE(length as _) } as usize;
@@ -1628,7 +2011,7 @@ mod tests {
             }
         }
 
-        fn send_many(sender: &OwnedFd, rights: &[OwnedFd], payload: &[u8]) {
+        pub(super) fn send_many(sender: &OwnedFd, rights: &[OwnedFd], payload: &[u8]) {
             let mut space = [MaybeUninit::uninit(); crate::cmsg_space!(ScmRights(3))];
             let mut control = SendAncillaryBuffer::new(&mut space);
             let borrowed = rights.iter().map(AsFd::as_fd).collect::<Vec<_>>();
