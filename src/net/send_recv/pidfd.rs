@@ -1029,6 +1029,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn singleton_plain_std_unwind_is_caught_without_any_received_resources() {
+        const CASE: &str = "net::send_recv::pidfd::tests::singleton_plain_std_unwind_is_caught_without_any_received_resources";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        // Independent baseline: no decoder, FD, packet or retained attempt.
+        let result = std::panic::catch_unwind(|| std::panic::panic_any(73_u8));
+        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+    }
+
+    fn actual_probe_guard(source: &str, indent: usize, name: &str, kernel: bool) -> bool {
+        let needle = format!("\n{}fn {name}() {{", " ".repeat(indent));
+        let Some((_, body)) = source.split_once(&needle) else {
+            return false;
+        };
+        let case = format!(
+            "net::send_recv::pidfd::tests::{}{name}",
+            if indent == 8 { "rights::" } else { "" }
+        );
+        let prefix = format!(
+            "const CASE: &str = {case:?}; if !retained_case_child(CASE, {kernel}) {{ return; }}"
+        );
+        body.split_whitespace()
+            .collect::<String>()
+            .starts_with(&prefix.split_whitespace().collect::<String>())
+    }
+
+    #[test]
+    fn actual_cleanup_probes_begin_only_after_the_exact_singleton_guard() {
+        let source = include_str!("pidfd.rs");
+        for (indent, name, kernel) in [
+            (
+                4,
+                "independently_encoded_64bit_credentials_padding_preserves_later_fd",
+                false,
+            ),
+            (
+                4,
+                "valid_zero_credential_data_keeps_one_owned_descriptor",
+                false,
+            ),
+            (4, "error_and_early_drop_close_all_known_descriptors", false),
+            (
+                4,
+                "negative_payloads_duplicates_and_malformed_credentials_clean_up",
+                false,
+            ),
+            (4, "actual_kernel_packet_is_owned_and_cloexec", true),
+            (
+                4,
+                "actual_unexpected_rights_and_payload_truncation_close_received_rights",
+                true,
+            ),
+            (
+                4,
+                "actual_ancillary_truncation_closes_already_delivered_rights",
+                true,
+            ),
+            (
+                8,
+                "synthetic_mixed_order_keeps_exact_owned_count_and_unavailable_pid",
+                false,
+            ),
+            (
+                8,
+                "synthetic_refusals_close_all_descriptors_and_strict_receiver_stays_strict",
+                false,
+            ),
+            (
+                8,
+                "malformed_rights_unknown_controls_and_empty_packets_refuse_and_close",
+                false,
+            ),
+            (
+                8,
+                "borrowed_socket_profile_and_empty_destination_refuse_without_closing_socket",
+                false,
+            ),
+            (
+                4,
+                "retained_private_errors_and_unwind_keep_the_actual_control_until_drop",
+                false,
+            ),
+            (
+                4,
+                "singleton_plain_std_unwind_is_caught_without_any_received_resources",
+                false,
+            ),
+        ] {
+            assert!(actual_probe_guard(source, indent, name, kernel));
+            assert!(!actual_probe_guard(source, indent, name, !kernel));
+            let needle = format!("\n{}fn {name}() {{", " ".repeat(indent));
+            let changed = source.replacen(&needle, &format!("{needle} let probe = endpoint();"), 1);
+            assert_ne!(source, changed);
+            assert!(!actual_probe_guard(&changed, indent, name, kernel));
+        }
+    }
+
     fn retained_case_child(case: &str, kernel: bool) -> bool {
         const MARKER: &str = "RUSTIX_RETAINED_RECEIVE_CASE";
         if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(case)) {
@@ -1049,8 +1148,9 @@ mod tests {
         } else {
             assert!(
                 output.status.success(),
-                "isolated pidfd singleton failed: exit {:?}, closed metadata {:?}",
+                "isolated pidfd singleton failed: exit {:?}, signal {:?}, closed metadata {:?}",
                 output.status.code(),
+                std::os::unix::process::ExitStatusExt::signal(&output.status),
                 retained_child_failure(&output.stderr),
             );
             let stdout = std::str::from_utf8(&output.stdout).unwrap();
@@ -1349,6 +1449,10 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn independently_encoded_64bit_credentials_padding_preserves_later_fd() {
+        const CASE: &str = "net::send_recv::pidfd::tests::independently_encoded_64bit_credentials_padding_preserves_later_fd";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
         let (owned, peer) = endpoint();
         let mut control = KernelPidfdControl::new();
         assert_eq!(size_of::<c::cmsghdr>(), 16);
@@ -1477,6 +1581,11 @@ mod tests {
 
     #[test]
     fn valid_zero_credential_data_keeps_one_owned_descriptor() {
+        const CASE: &str =
+            "net::send_recv::pidfd::tests::valid_zero_credential_data_keeps_one_owned_descriptor";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
         let (owned, peer) = endpoint();
         let mut control = KernelPidfdControl::new();
         owned_record(&mut control, SCM_PIDFD, owned);
@@ -1490,6 +1599,11 @@ mod tests {
 
     #[test]
     fn error_and_early_drop_close_all_known_descriptors() {
+        const CASE: &str =
+            "net::send_recv::pidfd::tests::error_and_early_drop_close_all_known_descriptors";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
         for flags in [
             ReturnFlags::empty(),
             ReturnFlags::TRUNC,
@@ -1515,6 +1629,10 @@ mod tests {
 
     #[test]
     fn negative_payloads_duplicates_and_malformed_credentials_clean_up() {
+        const CASE: &str = "net::send_recv::pidfd::tests::negative_payloads_duplicates_and_malformed_credentials_clean_up";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
         for raw in [-1_i32, -3, i32::MIN] {
             let (rights, peer) = endpoint();
             let mut control = KernelPidfdControl::new();
@@ -1661,9 +1779,14 @@ mod tests {
 
     #[test]
     fn actual_kernel_packet_is_owned_and_cloexec() {
+        const CASE: &str =
+            "net::send_recv::pidfd::tests::actual_kernel_packet_is_owned_and_cloexec";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
         let case = "actual_kernel_packet_is_owned_and_cloexec";
         let Some((sender, receiver)) = sockets_for_case(case) else {
-            return;
+            unsupported_fixture(case);
         };
         crate::net::send(&sender, b"x", SendFlags::empty()).unwrap();
         let mut byte = [0];
@@ -1682,9 +1805,13 @@ mod tests {
 
     #[test]
     fn actual_unexpected_rights_and_payload_truncation_close_received_rights() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_unexpected_rights_and_payload_truncation_close_received_rights";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
         let case = "actual_unexpected_rights_and_payload_truncation_close_received_rights";
         let Some(probe) = sockets_for_case(case) else {
-            return;
+            unsupported_fixture(case);
         };
         drop(probe);
         for payload in [&b"x"[..], &b"too-long"[..]] {
@@ -1701,9 +1828,13 @@ mod tests {
 
     #[test]
     fn actual_ancillary_truncation_closes_already_delivered_rights() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_ancillary_truncation_closes_already_delivered_rights";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
         let case = "actual_ancillary_truncation_closes_already_delivered_rights";
         let Some((sender, receiver)) = sockets_for_case(case) else {
-            return;
+            unsupported_fixture(case);
         };
         let (rights, peer) = endpoint();
         send_rights(&sender, &rights, b"x");
@@ -2051,6 +2182,10 @@ mod tests {
 
         #[test]
         fn synthetic_mixed_order_keeps_exact_owned_count_and_unavailable_pid() {
+            const CASE: &str = "net::send_recv::pidfd::tests::rights::synthetic_mixed_order_keeps_exact_owned_count_and_unavailable_pid";
+            if !retained_case_child(CASE, false) {
+                return;
+            }
             for expected in [PidfdRightsCount::One, PidfdRightsCount::Two] {
                 for order in [
                     [0, 1, 2],
@@ -2195,11 +2330,19 @@ mod tests {
 
         #[test]
         fn synthetic_refusals_close_all_descriptors_and_strict_receiver_stays_strict() {
+            const CASE: &str = "net::send_recv::pidfd::tests::rights::synthetic_refusals_close_all_descriptors_and_strict_receiver_stays_strict";
+            if !retained_case_child(CASE, false) {
+                return;
+            }
             synthetic_refusals_once();
         }
 
         #[test]
         fn malformed_rights_unknown_controls_and_empty_packets_refuse_and_close() {
+            const CASE: &str = "net::send_recv::pidfd::tests::rights::malformed_rights_unknown_controls_and_empty_packets_refuse_and_close";
+            if !retained_case_child(CASE, false) {
+                return;
+            }
             for case in 0..3 {
                 let (process, peer) = endpoint();
                 let (right, right_peer) = endpoint();
@@ -2254,6 +2397,10 @@ mod tests {
 
         #[test]
         fn borrowed_socket_profile_and_empty_destination_refuse_without_closing_socket() {
+            const CASE: &str = "net::send_recv::pidfd::tests::rights::borrowed_socket_profile_and_empty_destination_refuse_without_closing_socket";
+            if !retained_case_child(CASE, false) {
+                return;
+            }
             let (stream, peer) = UnixStream::pair().unwrap();
             let mut bytes = [0];
             assert!(matches!(
