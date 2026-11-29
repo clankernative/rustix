@@ -93,7 +93,7 @@ jobs:
             'actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody PASS' \
             'actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four PASS' \
             'actual_four_right_partial_kernel_control_retains_installed_resources_until_drop PASS' \
-            'actual_retained_four_right_descriptor_zero_is_owned_and_cloexec PASS' | sort > "$EVIDENCE/expected-kernel-outcomes.txt
+            'actual_retained_four_right_descriptor_zero_is_owned_and_cloexec PASS' | sort > "$EVIDENCE/expected-kernel-outcomes.txt"
           cmp "$EVIDENCE/kernel-outcomes.txt" "$EVIDENCE/expected-kernel-outcomes.txt"
       - name: Preserve the actual selected executable and source bytes
         run: |
