@@ -38,13 +38,13 @@ jobs:
       - name: Check out the full exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: e817d6842d10e3c67ecdd7a2ea21f5592ecd4c8d
+          ref: d05bd9570f3dab45a33bc839d80d809e21da6eec
           path: candidate
           persist-credentials: false
       - name: Bind source, toolchain and resolved build inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = e817d6842d10e3c67ecdd7a2ea21f5592ecd4c8d
+          test "$(git rev-parse HEAD)" = d05bd9570f3dab45a33bc839d80d809e21da6eec
           git diff --exit-code
           test ! -e "$CARGO_TARGET_DIR"
           mkdir -m 700 "$EVIDENCE"
@@ -77,7 +77,7 @@ jobs:
           set -e
           printf '%s\n' "${statuses[*]}" > "$EVIDENCE/module-exits.txt"
           test "${statuses[*]}" = '0 0 0 0'
-          grep -F 'test result: ok. 30 passed; 0 failed; 5 ignored;' "$EVIDENCE/module.log"
+          grep -F 'test result: ok. 31 passed; 0 failed; 5 ignored;' "$EVIDENCE/module.log"
           sed -n 's/.*RUSTIX_PIDFD_KERNEL \(.*\)/\1/p' "$EVIDENCE/module.log" | sort > "$EVIDENCE/kernel-outcomes.txt"
           printf '%s\n' \
             'actual_kernel_packet_is_owned_and_cloexec PASS' \
