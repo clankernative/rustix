@@ -1008,6 +1008,78 @@ mod tests {
         (location, category)
     }
 
+    const RETAINED_PROGRESS: &str = "RUSTIX_RETAINED_PROGRESS_V1 ";
+
+    fn retained_test_progress(iteration: u8, profile: u8, cut: u8, stage: u8) {
+        use std::io::Write;
+        // A diagnostic write error cannot replace an assertion or its result.
+        // Only the exact singleton calls this, with four one-digit numbers.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{RETAINED_PROGRESS}{iteration} {profile} {cut} {stage}"
+        );
+    }
+
+    fn retained_child_progress(stderr: &[u8]) -> Option<[u8; 4]> {
+        let text = String::from_utf8_lossy(stderr);
+        text.lines().rev().take(512).find_map(|line| {
+            let fields = line.strip_prefix(RETAINED_PROGRESS)?;
+            let mut fields = fields.split(' ');
+            let mut values = [0; 4];
+            for (index, maximum) in [1, 2, 3, 6].iter().enumerate() {
+                let field = fields.next()?;
+                if field.len() != 1 || !field.as_bytes()[0].is_ascii_digit() {
+                    return None;
+                }
+                let value = field.as_bytes()[0] - b'0';
+                if value > *maximum {
+                    return None;
+                }
+                values[index] = value;
+            }
+            if fields.next().is_some() {
+                return None;
+            }
+            Some(values)
+        })
+    }
+
+    #[test]
+    fn singleton_progress_is_four_closed_numbers_and_never_copies_foreign_text() {
+        let first = format!("{RETAINED_PROGRESS}0 0 0 0\n");
+        let last = format!("{RETAINED_PROGRESS}1 2 3 6\n");
+        assert_eq!(
+            retained_child_progress(first.as_bytes()),
+            Some([0, 0, 0, 0])
+        );
+        assert_eq!(
+            retained_child_progress(format!("{first}foreign text\n{last}tail\n").as_bytes()),
+            Some([1, 2, 3, 6])
+        );
+        for bad in [
+            "",
+            "0 0 0",
+            "0 0 0 0 extra",
+            "2 0 0 0",
+            "0 3 0 0",
+            "0 0 4 0",
+            "0 0 0 7",
+            "00 0 0 0",
+            "0 0 0 -1",
+            "foreign 0 0 0",
+        ] {
+            assert_eq!(
+                retained_child_progress(format!("{RETAINED_PROGRESS}{bad}\n").as_bytes()),
+                None
+            );
+        }
+        assert_eq!(retained_child_progress(b"unrelated private text"), None);
+        // At most 2*3*4*7=168 static records from the actual loop. This bounds
+        // only these diagnostic markers, not arbitrary child stdout/stderr.
+        assert_eq!(last.len(), first.len());
+        assert!(last.len() * 168 < 16 * 1024);
+    }
+
     #[test]
     fn singleton_failure_metadata_excludes_raw_child_text() {
         assert_eq!(
@@ -1036,8 +1108,12 @@ mod tests {
             return;
         }
         // Independent baseline: no decoder, FD, packet or retained attempt.
-        let result = std::panic::catch_unwind(|| std::panic::panic_any(73_u8));
-        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+        // Match the six deliberate unwinds in the resource fixture without
+        // constructing any descriptor, packet or decoder state.
+        for _ in 0..6 {
+            let result = std::panic::catch_unwind(|| std::panic::panic_any(73_u8));
+            assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+        }
     }
 
     fn actual_probe_guard(source: &str, indent: usize, name: &str, kernel: bool) -> bool {
@@ -1148,10 +1224,11 @@ mod tests {
         } else {
             assert!(
                 output.status.success(),
-                "isolated pidfd singleton failed: exit {:?}, signal {:?}, closed metadata {:?}",
+                "isolated pidfd singleton failed: exit {:?}, signal {:?}, closed metadata {:?}, last progress {:?}",
                 output.status.code(),
                 std::os::unix::process::ExitStatusExt::signal(&output.status),
                 retained_child_failure(&output.stderr),
+                retained_child_progress(&output.stderr),
             );
             let stdout = std::str::from_utf8(&output.stdout).unwrap();
             assert_eq!(
@@ -1182,12 +1259,17 @@ mod tests {
         if !retained_case_child(CASE, false) {
             return;
         }
-        for _ in 0..2 {
+        for iteration in 0..2 {
             for profile in [
                 PidfdReceiveProfile::NoRights,
                 PidfdReceiveProfile::OneRight,
                 PidfdReceiveProfile::TwoRights,
             ] {
+                let profile_index = match profile {
+                    PidfdReceiveProfile::NoRights => 0,
+                    PidfdReceiveProfile::OneRight => 1,
+                    PidfdReceiveProfile::TwoRights => 2,
+                };
                 for cut in 0..4 {
                     let mut attempt = PidfdReceiveAttempt::new();
                     let (process, process_peer) = endpoint();
@@ -1225,12 +1307,15 @@ mod tests {
                         } else {
                             ReturnFlags::empty()
                         };
+                        retained_test_progress(iteration as u8, profile_index, cut as u8, 0);
                         let result = attempt.validate_received_data(1, flags, profile);
+                        retained_test_progress(iteration as u8, profile_index, cut as u8, 1);
                         if cut == 3 {
                             std::panic::panic_any(73_u8);
                         }
                         result
                     }));
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 2);
                     if cut == 3 {
                         assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
                     } else {
@@ -1245,6 +1330,7 @@ mod tests {
                             }
                         );
                     }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 3);
                     for peer in &mut peers {
                         retained_probe_open(peer);
                     }
@@ -1256,10 +1342,13 @@ mod tests {
                     for peer in &mut peers {
                         retained_probe_open(peer);
                     }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 4);
                     drop(attempt);
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 5);
                     for peer in peers {
                         closed(peer);
                     }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 6);
                 }
             }
         }
