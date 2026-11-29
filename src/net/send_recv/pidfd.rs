@@ -102,6 +102,10 @@ pub enum PidfdReceiveProfile {
     OneRight,
     /// One PIDFD, credentials and exactly two transferred rights.
     TwoRights,
+    /// One PIDFD, credentials and exactly four transferred rights, for a
+    /// fixed courier packet. This does not validate the rights' object types,
+    /// relationships, liveness, creator or authority.
+    FourRights,
 }
 
 /// A complete strictly validated packet, with no authentication implied.
@@ -110,6 +114,15 @@ pub enum ReceivedPidfdTransferPacket {
     NoRights(ReceivedPidfdPacket),
     /// The exact one- or two-right grammar selected before reception.
     Rights(ReceivedPidfdRightsPacket),
+    /// The exact four-right retained courier grammar. The older separate
+    /// rights receiver still admits only its existing one- or two-right counts.
+    FourRights {
+        /// The original owned process handle and checked credential DATA.
+        packet: ReceivedPidfdPacket,
+        /// Four uniquely owned descriptors in their original kernel order.
+        /// No object type or native relationship has been authenticated.
+        rights: [OwnedFd; 4],
+    },
 }
 
 /// One preinstalled, one-shot strict process/rights reception owner.
@@ -533,7 +546,10 @@ fn decode_packet(
     let validated = validate_receive_packet(bytes, flags, control, PidfdReceiveProfile::NoRights)?;
     match take_received_packet(control, validated) {
         ReceivedPidfdTransferPacket::NoRights(packet) => Ok(packet),
-        ReceivedPidfdTransferPacket::Rights(_) => unreachable!("validated no-rights profile"),
+        ReceivedPidfdTransferPacket::Rights(_)
+        | ReceivedPidfdTransferPacket::FourRights { .. } => {
+            unreachable!("validated no-rights profile")
+        }
     }
 }
 
@@ -552,7 +568,10 @@ fn decode_rights_packet(
     let validated = validate_receive_packet(bytes, flags, control, profile)?;
     match take_received_packet(control, validated) {
         ReceivedPidfdTransferPacket::Rights(packet) => Ok(packet),
-        ReceivedPidfdTransferPacket::NoRights(_) => unreachable!("validated rights profile"),
+        ReceivedPidfdTransferPacket::NoRights(_)
+        | ReceivedPidfdTransferPacket::FourRights { .. } => {
+            unreachable!("validated one- or two-right profile")
+        }
     }
 }
 
@@ -568,6 +587,7 @@ enum ValidatedRightsSlots {
     NoRights,
     One(usize),
     Two([usize; 2]),
+    Four([usize; 4]),
 }
 
 fn validate_receive_packet(
@@ -589,7 +609,7 @@ fn validate_receive_packet(
     let mut identity = None;
     let mut credentials_count = 0;
     let mut rights_count = 0;
-    let mut rights = [None; 2];
+    let mut rights = [None; 4];
     loop {
         let record = match control.record(cursor) {
             Ok(Some(record)) => record,
@@ -656,15 +676,16 @@ fn validate_receive_packet(
                         issue.get_or_insert(RecvPidfdError::UnexpectedAncillary);
                         continue;
                     }
-                    PidfdReceiveProfile::OneRight => PidfdRightsCount::One,
-                    PidfdReceiveProfile::TwoRights => PidfdRightsCount::Two,
+                    PidfdReceiveProfile::OneRight => PidfdRightsCount::One.count(),
+                    PidfdReceiveProfile::TwoRights => PidfdRightsCount::Two.count(),
+                    PidfdReceiveProfile::FourRights => 4,
                 };
                 rights_count += 1;
-                if rights_count > 1 || record.length != expected.count() * size_of::<i32>() {
+                if rights_count > 1 || record.length != expected * size_of::<i32>() {
                     issue.get_or_insert(RecvPidfdError::RightsCountMismatch);
                     continue;
                 }
-                for (index, slot) in rights.iter_mut().enumerate().take(expected.count()) {
+                for (index, slot) in rights.iter_mut().enumerate().take(expected) {
                     let offset = record.payload + index * size_of::<i32>();
                     if control.integer(offset) < 0 {
                         issue.get_or_insert(RecvPidfdError::MalformedAncillary);
@@ -685,7 +706,9 @@ fn validate_receive_packet(
     let identity = identity.ok_or(RecvPidfdError::MissingCredentials)?;
     let rights = match profile {
         PidfdReceiveProfile::NoRights => ValidatedRightsSlots::NoRights,
-        PidfdReceiveProfile::OneRight | PidfdReceiveProfile::TwoRights => {
+        PidfdReceiveProfile::OneRight
+        | PidfdReceiveProfile::TwoRights
+        | PidfdReceiveProfile::FourRights => {
             let first = rights[0].ok_or(RecvPidfdError::RightsCountMismatch)?;
             if rights_count != 1 {
                 return Err(RecvPidfdError::RightsCountMismatch);
@@ -694,6 +717,12 @@ fn validate_receive_packet(
                 PidfdReceiveProfile::TwoRights => ValidatedRightsSlots::Two([
                     first,
                     rights[1].ok_or(RecvPidfdError::RightsCountMismatch)?,
+                ]),
+                PidfdReceiveProfile::FourRights => ValidatedRightsSlots::Four([
+                    first,
+                    rights[1].ok_or(RecvPidfdError::RightsCountMismatch)?,
+                    rights[2].ok_or(RecvPidfdError::RightsCountMismatch)?,
+                    rights[3].ok_or(RecvPidfdError::RightsCountMismatch)?,
                 ]),
                 _ => ValidatedRightsSlots::One(first),
             }
@@ -706,6 +735,11 @@ fn validate_receive_packet(
         ValidatedRightsSlots::Two([first, second]) => {
             control.descriptor_cloexec(first)?;
             control.descriptor_cloexec(second)?;
+        }
+        ValidatedRightsSlots::Four(slots) => {
+            for slot in slots {
+                control.descriptor_cloexec(slot)?;
+            }
         }
     }
     Ok(ValidatedReceiveData {
@@ -743,6 +777,17 @@ fn take_received_packet(
                     control.take_descriptor(second),
                 ]),
             })
+        }
+        ValidatedRightsSlots::Four([first, second, third, fourth]) => {
+            ReceivedPidfdTransferPacket::FourRights {
+                packet,
+                rights: [
+                    control.take_descriptor(first),
+                    control.take_descriptor(second),
+                    control.take_descriptor(third),
+                    control.take_descriptor(fourth),
+                ],
+            }
         }
     }
 }
@@ -1289,6 +1334,11 @@ mod tests {
                 "singleton_fallible_std_unwind_is_caught_without_any_received_resources",
                 false,
             ),
+            (4, "actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody", true),
+            (4, "actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four", true),
+            (4, "retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop", false),
+            (4, "actual_four_right_partial_kernel_control_retains_installed_resources_until_drop", true),
+            (4, "actual_retained_four_right_descriptor_zero_is_owned_and_cloexec", true),
         ] {
             assert!(actual_probe_guard(source, indent, name, kernel));
             assert!(!actual_probe_guard(source, indent, name, !kernel));
@@ -1364,6 +1414,7 @@ mod tests {
                     PidfdReceiveProfile::NoRights => 0,
                     PidfdReceiveProfile::OneRight => 1,
                     PidfdReceiveProfile::TwoRights => 2,
+                    PidfdReceiveProfile::FourRights => unreachable!("existing three-profile schedule"),
                 };
                 for cut in 0..4 {
                     let mut attempt = PidfdReceiveAttempt::new();
@@ -1378,6 +1429,7 @@ mod tests {
                         PidfdReceiveProfile::NoRights => 0,
                         PidfdReceiveProfile::OneRight => 1,
                         PidfdReceiveProfile::TwoRights => 2,
+                        PidfdReceiveProfile::FourRights => unreachable!("existing three-profile schedule"),
                     };
                     let mut descriptors = Vec::new();
                     for index in 0..count {
@@ -1544,6 +1596,7 @@ mod tests {
                     PidfdReceiveProfile::NoRights => 0,
                     PidfdReceiveProfile::OneRight => 1,
                     PidfdReceiveProfile::TwoRights => 2,
+                    PidfdReceiveProfile::FourRights => unreachable!("existing three-profile schedule"),
                 };
                 let mut peers = Vec::new();
                 let descriptors = (0..count)
@@ -1573,6 +1626,7 @@ mod tests {
                         ReceivedPidfdRights::One(_) => 1,
                         ReceivedPidfdRights::Two(_) => 2,
                     },
+                    ReceivedPidfdTransferPacket::FourRights { .. } => 4,
                 };
                 assert_eq!(actual_count, count);
                 assert!(attempt.take_validated_data().is_none());
@@ -1612,6 +1666,353 @@ mod tests {
         ));
         let untouched = recv_pidfd_packet(&receiver, &mut [IoSliceMut::new(&mut [0])]).unwrap();
         assert_eq!(untouched.bytes, 1);
+    }
+
+    #[test]
+    fn actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some(probe) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        drop(probe);
+        for _ in 0..2 {
+            let (sender, receiver) = sockets().expect("socket capability changed");
+            let mut peers = Vec::new();
+            let descriptors = (0..4)
+                .map(|_| {
+                    let (fd, peer) = endpoint();
+                    peers.push(peer);
+                    fd
+                })
+                .collect::<Vec<_>>();
+            rights::send_many(&sender, &descriptors, b"four");
+            drop(descriptors);
+            let mut attempt = PidfdReceiveAttempt::new();
+            let mut bytes = [0; 4];
+            attempt
+                .receive_once(&receiver, &mut [IoSliceMut::new(&mut bytes)], PidfdReceiveProfile::FourRights)
+                .unwrap();
+            assert_eq!(&bytes, b"four");
+            for peer in &mut peers {
+                retained_probe_open(peer);
+            }
+            let packet = attempt.take_validated_data().unwrap();
+            assert!(attempt.take_validated_data().is_none());
+            assert!(matches!(
+                attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights),
+                Err(RecvPidfdError::AttemptSpent)
+            ));
+            attempt.refuse();
+            drop(attempt);
+            let ReceivedPidfdTransferPacket::FourRights { packet, rights } = packet else {
+                panic!("wrong fixed four-right profile")
+            };
+            assert!(io::fcntl_getfd(&packet.process).unwrap().contains(io::FdFlags::CLOEXEC));
+            // Distinguishable socket resources prove kernel order mechanically;
+            // these are not authenticated actor PIDFDs or native owners.
+            for (index, (right, peer)) in rights.iter().zip(&mut peers).enumerate() {
+                assert!(io::fcntl_getfd(right).unwrap().contains(io::FdFlags::CLOEXEC));
+                assert_eq!(io::write(right, &[index as u8]).unwrap(), 1);
+                let mut observed = [255];
+                peer.read_exact(&mut observed).unwrap();
+                assert_eq!(observed, [index as u8]);
+            }
+            drop(rights);
+            drop(packet);
+            for peer in peers {
+                closed(peer);
+            }
+        }
+        let (sender, receiver) = sockets().expect("socket capability changed");
+        let mut attempt = PidfdReceiveAttempt::new();
+        assert!(matches!(attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights), Err(RecvPidfdError::Io(io::Errno::AGAIN))));
+        let mut peers = Vec::new();
+        let descriptors = (0..4).map(|_| {
+            let (fd, peer) = endpoint();
+            peers.push(peer);
+            fd
+        }).collect::<Vec<_>>();
+        rights::send_many(&sender, &descriptors, b"x");
+        drop(descriptors);
+        assert!(matches!(attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights), Err(RecvPidfdError::AttemptSpent)));
+        // Independently observe the untouched queued packet mechanically.
+        // This new library DATA holder is NOT a protocol retry or native grant;
+        // the genuine caller must keep its failed whole context terminal.
+        let mut untouched = PidfdReceiveAttempt::new();
+        untouched.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights).unwrap();
+        drop(untouched);
+        drop(attempt);
+        for peer in peers {
+            closed(peer);
+        }
+    }
+
+    #[test]
+    fn actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some(probe) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        drop(probe);
+        for (profile, count) in [
+            (PidfdReceiveProfile::FourRights, 0),
+            (PidfdReceiveProfile::FourRights, 1),
+            (PidfdReceiveProfile::FourRights, 2),
+            (PidfdReceiveProfile::FourRights, 3),
+            (PidfdReceiveProfile::FourRights, 5),
+            (PidfdReceiveProfile::NoRights, 4),
+            (PidfdReceiveProfile::OneRight, 4),
+            (PidfdReceiveProfile::TwoRights, 4),
+        ] {
+            let (sender, receiver) = sockets().expect("socket capability changed");
+            let mut peers = Vec::new();
+            let descriptors = (0..count).map(|_| {
+                let (fd, peer) = endpoint();
+                peers.push(peer);
+                fd
+            }).collect::<Vec<_>>();
+            if count == 0 {
+                crate::net::send(&sender, b"x", SendFlags::empty()).unwrap();
+            } else {
+                rights::send_many(&sender, &descriptors, b"x");
+            }
+            drop(descriptors);
+            let mut attempt = PidfdReceiveAttempt::new();
+            let result = attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], profile);
+            assert_eq!(result.unwrap_err(), if profile == PidfdReceiveProfile::NoRights {
+                RecvPidfdError::UnexpectedAncillary
+            } else {
+                RecvPidfdError::RightsCountMismatch
+            });
+            for peer in &mut peers {
+                retained_probe_open(peer);
+            }
+            assert!(attempt.take_validated_data().is_none());
+            assert!(matches!(
+                attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights),
+                Err(RecvPidfdError::AttemptSpent)
+            ));
+            attempt.refuse();
+            for peer in &mut peers {
+                retained_probe_open(peer);
+            }
+            drop(attempt);
+            for peer in peers {
+                closed(peer);
+            }
+        }
+        // The separate pre-existing one/two-right API is unchanged. It must
+        // reject four and perform its documented immediate refusal cleanup.
+        for count in [PidfdRightsCount::One, PidfdRightsCount::Two] {
+            let (sender, receiver) = sockets().expect("socket capability changed");
+            let mut peers = Vec::new();
+            let descriptors = (0..4).map(|_| {
+                let (fd, peer) = endpoint();
+                peers.push(peer);
+                fd
+            }).collect::<Vec<_>>();
+            rights::send_many(&sender, &descriptors, b"x");
+            drop(descriptors);
+            assert!(matches!(recv_pidfd_rights_packet(&receiver, &mut [IoSliceMut::new(&mut [0])], count), Err(RecvPidfdError::RightsCountMismatch)));
+            for peer in peers {
+                closed(peer);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop() {
+        const CASE: &str = "net::send_recv::pidfd::tests::retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        // Corrupted ancillary DATA with real owned probe descriptors, not a
+        // fabricated native process, actor, courier or authentication witness.
+        for cut in 0..4 {
+            let mut attempt = PidfdReceiveAttempt::new();
+            let (process, process_peer) = endpoint();
+            let mut peers = vec![process_peer];
+            owned_record(&mut attempt.control, SCM_PIDFD, process);
+            credential_record(&mut attempt.control, 0);
+            let descriptors = (0..4).map(|index| {
+                let (fd, peer) = endpoint();
+                if cut == 2 && index == 3 {
+                    io::fcntl_setfd(&fd, io::FdFlags::empty()).unwrap();
+                }
+                peers.push(peer);
+                fd
+            }).collect::<Vec<_>>();
+            rights::owned_rights(&mut attempt.control, descriptors);
+            if cut == 1 {
+                credential_record(&mut attempt.control, 1);
+            }
+            let requested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = attempt.validate_received_data(1, if cut == 0 { ReturnFlags::CTRUNC } else { ReturnFlags::empty() }, PidfdReceiveProfile::FourRights);
+                if cut == 3 {
+                    std::panic::panic_any(73_u8);
+                }
+                result
+            }));
+            if cut == 3 {
+                assert_eq!(*requested.unwrap_err().downcast::<u8>().unwrap(), 73);
+            } else {
+                assert_eq!(requested.unwrap().unwrap_err(), match cut {
+                    0 => RecvPidfdError::Truncated,
+                    1 => RecvPidfdError::DuplicateCredentials,
+                    _ => RecvPidfdError::DescriptorNotCloexec,
+                });
+            }
+            for peer in &mut peers {
+                retained_probe_open(peer);
+            }
+            attempt.refuse();
+            assert!(attempt.take_validated_data().is_none());
+            for peer in &mut peers {
+                retained_probe_open(peer);
+            }
+            drop(attempt);
+            for peer in peers {
+                closed(peer);
+            }
+        }
+    }
+
+    #[test]
+    fn actual_four_right_partial_kernel_control_retains_installed_resources_until_drop() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_four_right_partial_kernel_control_retains_installed_resources_until_drop";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some((sender, receiver)) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        let mut peers = Vec::new();
+        let descriptors = (0..4).map(|_| {
+            let (fd, peer) = endpoint();
+            peers.push(peer);
+            fd
+        }).collect::<Vec<_>>();
+        rights::send_many(&sender, &descriptors, b"x");
+        drop(descriptors);
+        let mut attempt = PidfdReceiveAttempt::new();
+        // Less than the whole PIDFD/credentials/four-right grammar. The
+        // kernel owns undelivered rights; retain every actually installed one.
+        attempt.control.capacity_limit = crate::cmsg_space!(ScmCredentials(1), ScmRights(4));
+        assert!(matches!(attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights), Err(RecvPidfdError::Truncated)));
+        let mut retained_rights = 0;
+        let mut partition = Vec::new();
+        for peer in &mut peers {
+            match peer.read(&mut [0]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    retained_rights += 1;
+                    partition.push(true);
+                }
+                Ok(0) => partition.push(false),
+                _ => panic!("unexpected controlled probe outcome"),
+            }
+        }
+        let mut cursor = 0;
+        let mut retained_process = 0;
+        while let Ok(Some(record)) = attempt.control.record(cursor) {
+            cursor = record.next;
+            if record.level == SOL_SOCKET && record.kind == SCM_PIDFD && record.length == size_of::<i32>() && attempt.control.integer(record.payload) >= 0 {
+                attempt.control.descriptor_cloexec(record.payload).unwrap();
+                retained_process += 1;
+            }
+        }
+        assert!(retained_rights + retained_process > 0, "actual partial installed resource required");
+        attempt.refuse();
+        assert!(attempt.take_validated_data().is_none());
+        for (peer, retained) in peers.iter_mut().zip(partition) {
+            if retained {
+                retained_probe_open(peer);
+            } else {
+                assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            }
+        }
+        drop(attempt);
+        for peer in peers {
+            closed(peer);
+        }
+    }
+
+    #[test]
+    fn actual_retained_four_right_descriptor_zero_is_owned_and_cloexec() {
+        const CASE: &str = "net::send_recv::pidfd::tests::actual_retained_four_right_descriptor_zero_is_owned_and_cloexec";
+        if !retained_case_child(CASE, true) {
+            return;
+        }
+        let Some((sender, receiver)) = sockets() else {
+            unsupported_fixture(CASE);
+        };
+        let mut peers = Vec::new();
+        let descriptors = (0..4).map(|_| {
+            let (fd, peer) = endpoint();
+            peers.push(peer);
+            fd
+        }).collect::<Vec<_>>();
+        rights::send_many(&sender, &descriptors, b"x");
+        drop(descriptors);
+        let mut attempt = PidfdReceiveAttempt::new();
+        // SAFETY: Only this post-exec singleton owns its explicit null stdin;
+        // no other case/caller may use descriptor zero here.
+        assert_eq!(unsafe { libc::close(0) }, 0);
+        attempt.receive_once(&receiver, &mut [IoSliceMut::new(&mut [0])], PidfdReceiveProfile::FourRights).unwrap();
+        let packet = attempt.take_validated_data().unwrap();
+        let ReceivedPidfdTransferPacket::FourRights { packet, rights } = packet else {
+            panic!("wrong fixed four-right profile")
+        };
+        assert_eq!(core::iter::once(&packet.process).chain(rights.iter()).filter(|fd| fd.as_raw_fd() == 0).count(), 1);
+        for fd in core::iter::once(&packet.process).chain(rights.iter()) {
+            assert!(io::fcntl_getfd(fd).unwrap().contains(io::FdFlags::CLOEXEC));
+        }
+        assert!(attempt.take_validated_data().is_none());
+        drop(attempt);
+        for fd in core::iter::once(&packet.process).chain(rights.iter()) {
+            assert!(io::fcntl_getfd(fd).is_ok());
+        }
+        drop(rights);
+        drop(packet);
+        for peer in peers {
+            closed(peer);
+        }
+    }
+
+    fn fixed_four_profile_is_closed(source: &str) -> bool {
+        fn variants(source: &str, name: &str) -> Option<Vec<String>> {
+            let marker = format!("pub enum {name} {{");
+            if source.matches(&marker).count() != 1 {
+                return None;
+            }
+            Some(source.split_once(&marker)?.1.split_once('}')?.0.lines()
+                .map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("///"))
+                .map(str::to_owned).collect())
+        }
+        variants(source, "PidfdRightsCount") == Some(vec!["One,".into(), "Two,".into()])
+            && variants(source, "PidfdReceiveProfile") == Some(vec!["NoRights,".into(), "OneRight,".into(), "TwoRights,".into(), "FourRights,".into()])
+            && source.matches("rights: [OwnedFd; 4],").count() == 1
+            && source.matches("PidfdReceiveProfile::FourRights => 4,").count() == 1
+    }
+
+    #[test]
+    fn actual_four_profile_is_fixed_and_does_not_expand_the_legacy_count_api() {
+        let source = include_str!("pidfd.rs").split("#[cfg(all(test, feature = \"std\"))]").next().unwrap();
+        assert!(fixed_four_profile_is_closed(source));
+        for (old, new) in [
+            ("    Two,\n", "    Two,\n    Four,\n"),
+            ("    FourRights,\n", "    FourRights,\n    Many(usize),\n"),
+            ("rights: [OwnedFd; 4],", "rights: Vec<OwnedFd>,"),
+            ("PidfdReceiveProfile::FourRights => 4,", "PidfdReceiveProfile::FourRights => 5,"),
+        ] {
+            assert_eq!(source.matches(old).count(), 1);
+            assert!(!fixed_four_profile_is_closed(&source.replacen(old, new, 1)));
+        }
     }
 
     #[test]
