@@ -1001,7 +1001,7 @@ mod tests {
         } else if text.contains("thread panicked while processing panic. aborting.")
             || text.contains("thread panicked while panicking. aborting.")
         {
-            "nested_panic"
+            "panic_abort_text"
         } else if text.contains("assertion `left == right` failed")
             || text.contains("assertion failed: `(left == right)`")
         {
@@ -1120,9 +1120,12 @@ mod tests {
             ),
             (
                 "thread panicked while processing panic. aborting.",
-                "nested_panic",
+                "panic_abort_text",
             ),
-            ("thread panicked while panicking. aborting.", "nested_panic"),
+            (
+                "thread panicked while panicking. aborting.",
+                "panic_abort_text",
+            ),
         ] {
             let input = format!("private fixture detail\n{message}\nmore private fixture detail");
             assert_eq!(retained_child_failure(input.as_bytes()), (None, expected));
