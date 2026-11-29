@@ -38,13 +38,13 @@ jobs:
       - name: Check out the full exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d78178c7d6cfaa6ab7b5e435f78aeddc4a534f91
+          ref: e817d6842d10e3c67ecdd7a2ea21f5592ecd4c8d
           path: candidate
           persist-credentials: false
       - name: Bind source, toolchain and resolved build inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = d78178c7d6cfaa6ab7b5e435f78aeddc4a534f91
+          test "$(git rev-parse HEAD)" = e817d6842d10e3c67ecdd7a2ea21f5592ecd4c8d
           git diff --exit-code
           test ! -e "$CARGO_TARGET_DIR"
           mkdir -m 700 "$EVIDENCE"
