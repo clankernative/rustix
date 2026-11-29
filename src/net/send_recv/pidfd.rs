@@ -994,6 +994,14 @@ mod tests {
         });
         let category = if text.contains("fatal runtime error: failed to initiate panic") {
             "unwind_setup"
+        } else if text.contains("fatal runtime error: Rust cannot catch foreign exceptions") {
+            "foreign_exception"
+        } else if text.contains("fatal runtime error: Rust panics must be rethrown") {
+            "panic_not_rethrown"
+        } else if text.contains("thread panicked while processing panic. aborting.")
+            || text.contains("thread panicked while panicking. aborting.")
+        {
+            "nested_panic"
         } else if text.contains("assertion `left == right` failed")
             || text.contains("assertion failed: `(left == right)`")
         {
@@ -1099,6 +1107,37 @@ mod tests {
             retained_child_failure(b"fatal runtime error: failed to initiate panic"),
             (None, "unwind_setup")
         );
+        // These fixed messages are emitted by Rust1.65's standard panic
+        // runtime. A match categorizes text; it does not prove the abort cause.
+        for (message, expected) in [
+            (
+                "fatal runtime error: Rust cannot catch foreign exceptions",
+                "foreign_exception",
+            ),
+            (
+                "fatal runtime error: Rust panics must be rethrown",
+                "panic_not_rethrown",
+            ),
+            (
+                "thread panicked while processing panic. aborting.",
+                "nested_panic",
+            ),
+            ("thread panicked while panicking. aborting.", "nested_panic"),
+        ] {
+            let input = format!("private fixture detail\n{message}\nmore private fixture detail");
+            assert_eq!(retained_child_failure(input.as_bytes()), (None, expected));
+        }
+        for message in [
+            "Rust cannot catch",
+            "Rust panics",
+            "thread panicked while",
+            "foreign private text",
+        ] {
+            assert_eq!(
+                retained_child_failure(message.as_bytes()),
+                (None, "unknown")
+            );
+        }
     }
 
     #[test]
