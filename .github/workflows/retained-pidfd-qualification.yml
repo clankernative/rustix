@@ -1,7 +1,7 @@
 name: Retained PIDFD receive Linux qualification
 "on":
   push:
-    branches: [codex/retained-pidfd-qualification-20261128]
+    branches: [codex/four-right-pidfd-qualification-20261129]
 permissions:
   contents: read
 concurrency:
@@ -38,13 +38,13 @@ jobs:
       - name: Check out the full exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d05bd9570f3dab45a33bc839d80d809e21da6eec
+          ref: 2bf9111e3f16c88d6b9df56528039f8f30505bad
           path: candidate
           persist-credentials: false
       - name: Bind source, toolchain and resolved build inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = d05bd9570f3dab45a33bc839d80d809e21da6eec
+          test "$(git rev-parse HEAD)" = 2bf9111e3f16c88d6b9df56528039f8f30505bad
           git diff --exit-code
           test ! -e "$CARGO_TARGET_DIR"
           mkdir -m 700 "$EVIDENCE"
@@ -77,7 +77,7 @@ jobs:
           set -e
           printf '%s\n' "${statuses[*]}" > "$EVIDENCE/module-exits.txt"
           test "${statuses[*]}" = '0 0 0 0'
-          grep -F 'test result: ok. 31 passed; 0 failed; 5 ignored;' "$EVIDENCE/module.log"
+          grep -F 'test result: ok. 37 passed; 0 failed; 5 ignored;' "$EVIDENCE/module.log"
           sed -n 's/.*RUSTIX_PIDFD_KERNEL \(.*\)/\1/p' "$EVIDENCE/module.log" | sort > "$EVIDENCE/kernel-outcomes.txt"
           printf '%s\n' \
             'actual_kernel_packet_is_owned_and_cloexec PASS' \
@@ -89,7 +89,11 @@ jobs:
             'actual_descriptor_zero_is_owned_in_the_separate_receiver PASS' \
             'actual_retained_no_rights_keeps_descriptor_zero_and_spends_extraction_once PASS' \
             'actual_retained_wrong_profile_keeps_received_right_until_later_drop PASS' \
-            'actual_retained_all_three_profiles_transfer_once_without_early_cleanup PASS' | sort > "$EVIDENCE/expected-kernel-outcomes.txt"
+            'actual_retained_all_three_profiles_transfer_once_without_early_cleanup PASS' \
+            'actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody PASS' \
+            'actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four PASS' \
+            'actual_four_right_partial_kernel_control_retains_installed_resources_until_drop PASS' \
+            'actual_retained_four_right_descriptor_zero_is_owned_and_cloexec PASS' | sort > "$EVIDENCE/expected-kernel-outcomes.txt
           cmp "$EVIDENCE/kernel-outcomes.txt" "$EVIDENCE/expected-kernel-outcomes.txt"
       - name: Preserve the actual selected executable and source bytes
         run: |
