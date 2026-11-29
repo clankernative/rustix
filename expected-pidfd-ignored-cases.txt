@@ -1,0 +1,5 @@
+net::send_recv::pidfd::tests::descriptor_zero_child: test
+net::send_recv::pidfd::tests::kernel_cleanup_child: test
+net::send_recv::pidfd::tests::rights::descriptor_zero_rights_child: test
+net::send_recv::pidfd::tests::rights::kernel_rights_child: test
+net::send_recv::pidfd::tests::synthetic_failure_controls_child: test

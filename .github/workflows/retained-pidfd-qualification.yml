@@ -50,6 +50,8 @@ jobs:
           mkdir -m 700 "$EVIDENCE"
           git rev-parse HEAD 'HEAD^{tree}' > "$EVIDENCE/source.txt"
           git ls-files -z | xargs -0 sha256sum > "$EVIDENCE/tracked-source.txt"
+          git -C "$GITHUB_WORKSPACE/qualification" rev-parse HEAD 'HEAD^{tree}' > "$EVIDENCE/qualification-source.txt"
+          (cd "$GITHUB_WORKSPACE/qualification" && sha256sum qualification.lock expected-pidfd-cases.txt expected-pidfd-ignored-cases.txt .github/workflows/retained-pidfd-qualification.yml) > "$EVIDENCE/qualification-inputs.txt"
           uname -srvm > "$EVIDENCE/kernel.txt"
           rustup toolchain install 1.100.0 --profile minimal
           rustc +1.100.0 --version --verbose > "$EVIDENCE/rustc.txt"
@@ -118,6 +120,19 @@ jobs:
           cp "$executable" "$EVIDENCE/selected-unit-executable"
           chmod 600 "$EVIDENCE/selected-unit-executable"
           sha256sum "$EVIDENCE/selected-unit-executable" > "$EVIDENCE/selected-executable-sha256.txt"
+          # Listing executes no test. Compare the complete actual compiled
+          # family and its ignored subset to the reviewed candidate inventory;
+          # aggregate counts alone cannot identify an omitted/replaced case.
+          "$executable" net::send_recv::pidfd::tests:: --list > "$EVIDENCE/compiled-list.txt"
+          "$executable" net::send_recv::pidfd::tests:: --ignored --list > "$EVIDENCE/compiled-ignored-list.txt"
+          sed -n '/: test$/p' "$EVIDENCE/compiled-list.txt" | LC_ALL=C sort > "$EVIDENCE/compiled-cases.txt"
+          sed -n '/: test$/p' "$EVIDENCE/compiled-ignored-list.txt" | LC_ALL=C sort > "$EVIDENCE/compiled-ignored-cases.txt"
+          cp "$GITHUB_WORKSPACE/qualification/expected-pidfd-cases.txt" "$EVIDENCE/expected-pidfd-cases.txt"
+          cp "$GITHUB_WORKSPACE/qualification/expected-pidfd-ignored-cases.txt" "$EVIDENCE/expected-pidfd-ignored-cases.txt"
+          test "$(wc -l < "$EVIDENCE/compiled-cases.txt")" -eq 42
+          test "$(wc -l < "$EVIDENCE/compiled-ignored-cases.txt")" -eq 5
+          cmp "$EVIDENCE/compiled-cases.txt" "$EVIDENCE/expected-pidfd-cases.txt"
+          cmp "$EVIDENCE/compiled-ignored-cases.txt" "$EVIDENCE/expected-pidfd-ignored-cases.txt"
           cp src/net/send_recv/pidfd.rs "$EVIDENCE/component-pidfd.rs"
           cp src/net/send_recv/mod.rs "$EVIDENCE/component-mod.rs"
           cp src/backend/linux_raw/net/syscalls.rs "$EVIDENCE/linux-raw-syscalls.rs"
