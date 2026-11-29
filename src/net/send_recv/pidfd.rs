@@ -158,10 +158,11 @@ impl PidfdReceiveAttempt {
     ///
     /// All failures, including an unsent `EAGAIN`, permanently refuse this
     /// attempt. A consumed packet is never retried. Payload and ancillary
-    /// validation use the same strict grammar as [`recv_pidfd_packet`] or
-    /// [`recv_pidfd_rights_packet`] for the selected closed profile, but
-    /// descriptors remain inside this owner during every fallible check and
-    /// on error. The no-rights profile also retains its actual PIDFD on refusal.
+    /// validation for the no/one/two-right profiles use the same strict grammar
+    /// as [`recv_pidfd_packet`] or [`recv_pidfd_rights_packet`]. The fixed
+    /// four-right grammar is retained-only; the older separate receiver still
+    /// refuses four. Descriptors remain inside this owner during every fallible
+    /// check and on error. The no-rights profile retains its PIDFD on refusal.
     pub fn receive_once<Fd: AsFd>(
         &mut self,
         socket: Fd,
@@ -3084,7 +3085,10 @@ mod tests {
         }
 
         pub(super) fn send_many(sender: &OwnedFd, rights: &[OwnedFd], payload: &[u8]) {
-            let mut space = [MaybeUninit::uninit(); crate::cmsg_space!(ScmRights(3))];
+            // Test-only finite maximum: the four-right courier's one-extra
+            // negative must reach the receiver even on 32-bit CMSG alignment.
+            assert!(rights.len() <= 5);
+            let mut space = [MaybeUninit::uninit(); crate::cmsg_space!(ScmRights(5))];
             let mut control = SendAncillaryBuffer::new(&mut space);
             let borrowed = rights.iter().map(AsFd::as_fd).collect::<Vec<_>>();
             assert!(control.push(SendAncillaryMessage::ScmRights(&borrowed)));
