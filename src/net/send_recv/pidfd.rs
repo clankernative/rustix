@@ -1158,6 +1158,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn singleton_fallible_std_unwind_is_caught_without_any_received_resources() {
+        const CASE: &str = "net::send_recv::pidfd::tests::singleton_fallible_std_unwind_is_caught_without_any_received_resources";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        // Match the retained fixture's Result<(), RecvPidfdError> return,
+        // AssertUnwindSafe mutable capture, full schedule and six u8 unwinds.
+        // Unlike that fixture, this owns no descriptor, decoder or attempt.
+        // This diagnostic baseline cannot qualify resource retention or turn
+        // the original failing fixture into a pass.
+        let mut visits = 0_u8;
+        let mut unwinds = 0_u8;
+        for iteration in 0..2 {
+            for profile in 0..3 {
+                for cut in 0..4 {
+                    let checked: Result<(), RecvPidfdError> = match cut {
+                        0 => Err(RecvPidfdError::Truncated),
+                        1 if profile == 0 => Err(RecvPidfdError::UnexpectedAncillary),
+                        1 => Err(RecvPidfdError::RightsCountMismatch),
+                        2 => Err(RecvPidfdError::DescriptorNotCloexec),
+                        _ => Ok(()),
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        visits += 1;
+                        retained_test_progress(iteration, profile, cut, 0);
+                        let result = checked;
+                        retained_test_progress(iteration, profile, cut, 1);
+                        if cut == 3 {
+                            std::panic::panic_any(73_u8);
+                        }
+                        result
+                    }));
+                    retained_test_progress(iteration, profile, cut, 2);
+                    if cut == 3 {
+                        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        unwinds += 1;
+                    } else {
+                        assert_eq!(result.unwrap(), checked);
+                    }
+                    retained_test_progress(iteration, profile, cut, 3);
+                }
+            }
+        }
+        assert_eq!(visits, 24);
+        assert_eq!(unwinds, 6);
+    }
+
     fn actual_probe_guard(source: &str, indent: usize, name: &str, kernel: bool) -> bool {
         let needle = format!("\n{}fn {name}() {{", " ".repeat(indent));
         let Some((_, body)) = source.split_once(&needle) else {
@@ -1234,6 +1282,11 @@ mod tests {
             (
                 4,
                 "singleton_plain_std_unwind_is_caught_without_any_received_resources",
+                false,
+            ),
+            (
+                4,
+                "singleton_fallible_std_unwind_is_caught_without_any_received_resources",
                 false,
             ),
         ] {
