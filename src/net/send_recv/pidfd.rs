@@ -2904,7 +2904,7 @@ mod tests {
                         let result = checked;
                         retained_test_progress(iteration, profile, cut, 1);
                         if cut == 3 {
-                            // This cut is AFTER actual successful validation,
+                            // The baseline success cut must hold its actual Ok,
                             // never an ignored Err followed by a caller panic.
                             assert_eq!(result, Ok(()));
                             std::panic::panic_any(73_u8);
@@ -3654,6 +3654,8 @@ mod tests {
                     PidfdReceiveProfile::FourRights,
                 );
                 if cut == 3 {
+                    // The unwind cut follows actual successful validation.
+                    assert_eq!(result, Ok(()));
                     std::panic::panic_any(73_u8);
                 }
                 result
