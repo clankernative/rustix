@@ -1097,6 +1097,454 @@ mod tests {
         })
     }
 
+    const CHILD_DIAGNOSTIC_BYTES: u64 = 1024 * 1024;
+    const CHILD_DIAGNOSTIC_STREAM_BYTES: u64 = 768 * 1024;
+    const CHILD_DIAGNOSTIC_LINE_BYTES: usize = 4096;
+    const CHILD_DIAGNOSTIC_LINES: u64 = 4096;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ChildDiagnosticError {
+        Arithmetic,
+        ByteLimit,
+        LineLimit,
+        InvalidUtf8,
+        AfterEof,
+        Incomplete,
+    }
+
+    struct ChildDiagnosticLine {
+        bytes: [u8; CHILD_DIAGNOSTIC_LINE_BYTES],
+        used: usize,
+        consumed: u64,
+        lines: u64,
+        eof: bool,
+    }
+
+    impl ChildDiagnosticLine {
+        fn new() -> Self {
+            Self {
+                bytes: [0; CHILD_DIAGNOSTIC_LINE_BYTES],
+                used: 0,
+                consumed: 0,
+                lines: 0,
+                eof: false,
+            }
+        }
+
+        fn finish_line(
+            &mut self,
+            case: &str,
+            stderr: bool,
+        ) -> Result<ChildLineData, ChildDiagnosticError> {
+            self.lines = self
+                .lines
+                .checked_add(1)
+                .ok_or(ChildDiagnosticError::Arithmetic)?;
+            if self.lines > CHILD_DIAGNOSTIC_LINES {
+                return Err(ChildDiagnosticError::LineLimit);
+            }
+            let line = std::str::from_utf8(&self.bytes[..self.used])
+                .map_err(|_| ChildDiagnosticError::InvalidUtf8)?;
+            let data = if stderr {
+                let (location, category) = retained_child_failure(line.as_bytes());
+                ChildLineData {
+                    location,
+                    category,
+                    progress: retained_child_progress(line.as_bytes()),
+                    case_line: false,
+                    summary: false,
+                }
+            } else {
+                ChildLineData {
+                    location: None,
+                    category: "unknown",
+                    progress: None,
+                    case_line: line
+                        .strip_prefix("test ")
+                        .and_then(|s| s.strip_suffix(" ... ok"))
+                        == Some(case),
+                    summary: line.contains("1 passed; 0 failed; 0 ignored"),
+                }
+            };
+            self.bytes[..self.used].fill(0);
+            self.used = 0;
+            Ok(data)
+        }
+    }
+
+    // DATA only; never retain or format a foreign line or panic payload.
+    struct ChildLineData {
+        location: Option<u32>,
+        category: &'static str,
+        progress: Option<[u8; 4]>,
+        case_line: bool,
+        summary: bool,
+    }
+
+    struct BoundedChildDiagnostics {
+        stdout: ChildDiagnosticLine,
+        stderr: ChildDiagnosticLine,
+        consumed: u64,
+        case: &'static str,
+        case_lines: u32,
+        summary: bool,
+        location: Option<u32>,
+        category: &'static str,
+        progress: Option<[u8; 4]>,
+        progress_age: u64,
+        refused: Option<ChildDiagnosticError>,
+    }
+
+    impl BoundedChildDiagnostics {
+        fn new(case: &'static str) -> Self {
+            Self {
+                stdout: ChildDiagnosticLine::new(),
+                stderr: ChildDiagnosticLine::new(),
+                consumed: 0,
+                case,
+                case_lines: 0,
+                summary: false,
+                location: None,
+                category: "unknown",
+                progress: None,
+                progress_age: 0,
+                refused: None,
+            }
+        }
+
+        fn refuse<T>(&mut self, error: ChildDiagnosticError) -> Result<T, ChildDiagnosticError> {
+            if self.refused.is_none() {
+                self.refused = Some(error);
+            }
+            self.stdout.bytes.fill(0);
+            self.stderr.bytes.fill(0);
+            self.stdout.used = 0;
+            self.stderr.used = 0;
+            Err(self.refused.unwrap())
+        }
+
+        fn observe(
+            &mut self,
+            data: ChildLineData,
+            stderr: bool,
+        ) -> Result<(), ChildDiagnosticError> {
+            if stderr {
+                if data.location.is_some() {
+                    self.location = data.location;
+                }
+                let priorities = [
+                    "unwind_setup",
+                    "foreign_exception",
+                    "panic_not_rethrown",
+                    "panic_abort_text",
+                    "equality",
+                    "unwrap",
+                    "assertion",
+                    "unknown",
+                ];
+                let current = priorities.iter().position(|v| *v == self.category).unwrap();
+                let next = priorities.iter().position(|v| *v == data.category).unwrap();
+                if next < current {
+                    self.category = data.category;
+                }
+                self.progress_age = self
+                    .progress_age
+                    .checked_add(1)
+                    .ok_or(ChildDiagnosticError::Arithmetic)?;
+                if data.progress.is_some() {
+                    self.progress = data.progress;
+                    self.progress_age = 0;
+                }
+            } else {
+                self.case_lines = self
+                    .case_lines
+                    .checked_add(u32::from(data.case_line))
+                    .ok_or(ChildDiagnosticError::Arithmetic)?;
+                self.summary |= data.summary;
+            }
+            Ok(())
+        }
+
+        fn feed(&mut self, stderr: bool, bytes: &[u8]) -> Result<(), ChildDiagnosticError> {
+            // Count the ENTIRE consumed chunk even after an earlier refusal;
+            // unknown/discarded lines never disappear from byte accounting.
+            let length = match u64::try_from(bytes.len()) {
+                Ok(n) => n,
+                Err(_) => return self.refuse(ChildDiagnosticError::Arithmetic),
+            };
+            self.consumed = match self.consumed.checked_add(length) {
+                Some(n) => n,
+                None => return self.refuse(ChildDiagnosticError::Arithmetic),
+            };
+            let stream = if stderr {
+                &mut self.stderr
+            } else {
+                &mut self.stdout
+            };
+            stream.consumed = match stream.consumed.checked_add(length) {
+                Some(n) => n,
+                None => return self.refuse(ChildDiagnosticError::Arithmetic),
+            };
+            if let Some(error) = self.refused {
+                return Err(error);
+            }
+            if stream.eof {
+                return self.refuse(ChildDiagnosticError::AfterEof);
+            }
+            if stream.consumed > CHILD_DIAGNOSTIC_STREAM_BYTES
+                || self.consumed > CHILD_DIAGNOSTIC_BYTES
+            {
+                return self.refuse(ChildDiagnosticError::ByteLimit);
+            }
+            for byte in bytes {
+                let stream = if stderr {
+                    &mut self.stderr
+                } else {
+                    &mut self.stdout
+                };
+                if *byte == b'\n' {
+                    let parsed = stream.finish_line(self.case, stderr);
+                    let parsed = match parsed {
+                        Ok(data) => data,
+                        Err(error) => return self.refuse(error),
+                    };
+                    if let Err(error) = self.observe(parsed, stderr) {
+                        return self.refuse(error);
+                    }
+                } else {
+                    if stream.used == CHILD_DIAGNOSTIC_LINE_BYTES {
+                        return self.refuse(ChildDiagnosticError::LineLimit);
+                    }
+                    stream.bytes[stream.used] = *byte;
+                    stream.used += 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn eof(&mut self, stderr: bool) -> Result<(), ChildDiagnosticError> {
+            if let Some(error) = self.refused {
+                return Err(error);
+            }
+            let stream = if stderr {
+                &mut self.stderr
+            } else {
+                &mut self.stdout
+            };
+            if stream.eof {
+                return self.refuse(ChildDiagnosticError::AfterEof);
+            }
+            if stream.used != 0 {
+                let parsed = stream.finish_line(self.case, stderr);
+                let parsed = match parsed {
+                    Ok(data) => data,
+                    Err(error) => return self.refuse(error),
+                };
+                if let Err(error) = self.observe(parsed, stderr) {
+                    return self.refuse(error);
+                }
+            }
+            if stderr {
+                self.stderr.eof = true;
+            } else {
+                self.stdout.eof = true;
+            }
+            Ok(())
+        }
+
+        fn complete(&mut self) -> Result<(), ChildDiagnosticError> {
+            if let Some(error) = self.refused {
+                return Err(error);
+            }
+            if !self.stdout.eof || !self.stderr.eof {
+                return self.refuse(ChildDiagnosticError::Incomplete);
+            }
+            Ok(())
+        }
+
+        fn progress_data(&self) -> Option<[u8; 4]> {
+            if self.progress_age < 512 {
+                self.progress
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_keep_exact_oracles_without_foreign_text() {
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(false,b"foreign text\ntest fixture::case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n").unwrap();
+        d.feed(
+            true,
+            b"private fixture description\nsrc/net/send_recv/pidfd.rs:7:2\n",
+        )
+        .unwrap();
+        d.feed(true, format!("{RETAINED_PROGRESS}0 1 2 3\n").as_bytes())
+            .unwrap();
+        d.feed(
+            true,
+            b"assertion failed\nfatal runtime error: failed to initiate panic\n",
+        )
+        .unwrap();
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        d.complete().unwrap();
+        assert_eq!(d.case_lines, 1);
+        assert!(d.summary);
+        assert_eq!(d.location, Some(7));
+        assert_eq!(d.category, "unwind_setup");
+        assert_eq!(d.progress_data(), Some([0, 1, 2, 3]));
+        assert_eq!(d.stdout.used, 0);
+        assert_eq!(d.stderr.used, 0);
+        assert!(d
+            .stdout
+            .bytes
+            .iter()
+            .chain(d.stderr.bytes.iter())
+            .all(|b| *b == 0));
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_never_repair_overflow_or_hide_consumed_bytes() {
+        for stderr in [false, true] {
+            let mut d = BoundedChildDiagnostics::new("fixture::case");
+            d.feed(stderr, &[b'x'; CHILD_DIAGNOSTIC_LINE_BYTES])
+                .unwrap();
+            assert_eq!(d.feed(stderr, b"x"), Err(ChildDiagnosticError::LineLimit));
+            let before = d.consumed;
+            assert_eq!(
+                d.feed(stderr, b"discarded\n"),
+                Err(ChildDiagnosticError::LineLimit)
+            );
+            assert_eq!(d.consumed, before + 10);
+            assert_eq!(d.complete(), Err(ChildDiagnosticError::LineLimit));
+            assert!(d
+                .stdout
+                .bytes
+                .iter()
+                .chain(d.stderr.bytes.iter())
+                .all(|b| *b == 0));
+        }
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.consumed = CHILD_DIAGNOSTIC_BYTES;
+        assert_eq!(d.feed(false, b"x"), Err(ChildDiagnosticError::ByteLimit));
+        assert_eq!(d.consumed, CHILD_DIAGNOSTIC_BYTES + 1);
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.stderr.consumed = CHILD_DIAGNOSTIC_STREAM_BYTES;
+        assert_eq!(d.feed(true, b"x"), Err(ChildDiagnosticError::ByteLimit));
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.consumed = u64::MAX;
+        assert_eq!(d.feed(false, b"x"), Err(ChildDiagnosticError::Arithmetic));
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_require_complete_utf8_and_both_eofs() {
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(false, &[0xc3]).unwrap();
+        d.feed(false, &[0xa9, b'\n']).unwrap();
+        d.eof(false).unwrap();
+        assert_eq!(d.complete(), Err(ChildDiagnosticError::Incomplete));
+        assert_eq!(d.eof(true), Err(ChildDiagnosticError::Incomplete));
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(true, &[0xc3]).unwrap();
+        assert_eq!(d.eof(true), Err(ChildDiagnosticError::InvalidUtf8));
+        assert_eq!(
+            d.feed(false, b"test fixture::case ... ok\n"),
+            Err(ChildDiagnosticError::InvalidUtf8)
+        );
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.eof(false).unwrap();
+        assert_eq!(d.feed(false, b"x"), Err(ChildDiagnosticError::AfterEof));
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_keep_duplicates_and_old_progress_window_visible() {
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        for _ in 0..2 {
+            d.feed(false, b"test fixture::case ... ok\n").unwrap();
+        }
+        assert_eq!(d.case_lines, 2);
+        d.feed(true, format!("{RETAINED_PROGRESS}1 2 3 6\n").as_bytes())
+            .unwrap();
+        for _ in 0..511 {
+            d.feed(true, b"unknown\n").unwrap();
+        }
+        assert_eq!(d.progress_data(), Some([1, 2, 3, 6]));
+        d.feed(true, b"unknown\n").unwrap();
+        assert_eq!(d.progress_data(), None);
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.stdout.lines = CHILD_DIAGNOSTIC_LINES;
+        assert_eq!(d.feed(false, b"\n"), Err(ChildDiagnosticError::LineLimit));
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_accept_exact_byte_and_line_limits_then_refuse_extra() {
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        let mut chunk = [b'x'; 1024];
+        chunk[1023] = b'\n';
+        for _ in 0..512 {
+            d.feed(false, &chunk).unwrap();
+            d.feed(true, &chunk).unwrap();
+        }
+        assert_eq!(d.consumed, CHILD_DIAGNOSTIC_BYTES);
+        assert_eq!(d.feed(false, b"x"), Err(ChildDiagnosticError::ByteLimit));
+        assert_eq!(d.complete(), Err(ChildDiagnosticError::ByteLimit));
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        for _ in 0..768 {
+            d.feed(true, &chunk).unwrap();
+        }
+        assert_eq!(d.stderr.consumed, CHILD_DIAGNOSTIC_STREAM_BYTES);
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        d.complete().unwrap();
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        for _ in 0..CHILD_DIAGNOSTIC_LINES {
+            d.feed(false, b"\n").unwrap();
+        }
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        d.complete().unwrap();
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_refuse_each_checked_counter_and_incomplete_oracle() {
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.stderr.consumed = u64::MAX;
+        assert_eq!(d.feed(true, b"x"), Err(ChildDiagnosticError::Arithmetic));
+        assert_eq!(d.consumed, 1);
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.case_lines = u32::MAX;
+        assert_eq!(
+            d.feed(false, b"test fixture::case ... ok\n"),
+            Err(ChildDiagnosticError::Arithmetic)
+        );
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.progress_age = u64::MAX;
+        assert_eq!(
+            d.feed(true, b"unknown\n"),
+            Err(ChildDiagnosticError::Arithmetic)
+        );
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(
+            false,
+            b"test fixture::other ... ok\n1 passed; 0 failed; 0 ignored\n",
+        )
+        .unwrap();
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        d.complete().unwrap();
+        assert_eq!(d.case_lines, 0);
+        assert!(d.summary);
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(false, b"test fixture::case ... ok").unwrap();
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        d.complete().unwrap();
+        assert_eq!(d.case_lines, 1);
+        assert!(!d.summary);
+    }
+
     #[test]
     fn singleton_progress_is_four_closed_numbers_and_never_copies_foreign_text() {
         let first = format!("{RETAINED_PROGRESS}0 0 0 0\n");
