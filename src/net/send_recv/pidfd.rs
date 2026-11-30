@@ -1650,9 +1650,9 @@ mod tests {
     fn bounded_child_final_oracle_refuses_missing_wrong_and_duplicate_case_or_summary() {
         const SUMMARY:&[u8]=b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s\n";
         for cases in [
-            b"".as_slice(),
-            b"test fixture::wrong ... ok\n".as_slice(),
-            b"test fixture::case ... ok\ntest fixture::case ... ok\n".as_slice(),
+            &b""[..],
+            &b"test fixture::wrong ... ok\n"[..],
+            &b"test fixture::case ... ok\ntest fixture::case ... ok\n"[..],
         ] {
             let mut d = BoundedChildDiagnostics::new("fixture::case");
             d.feed(false, cases).unwrap();
@@ -1679,6 +1679,365 @@ mod tests {
             d.require_singleton_data(),
             Err(ChildDiagnosticError::Singleton)
         );
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ChildHarnessFailure {
+        Spawn,
+        MissingPipe,
+        PipeProfile,
+        Read,
+        Wait,
+        Diagnostics(ChildDiagnosticError),
+        Deadline,
+    }
+
+    struct CollectedRetainedChild {
+        child: Option<std::process::Child>,
+        stdout: Option<std::process::ChildStdout>,
+        stderr: Option<std::process::ChildStderr>,
+        stdout_done: bool,
+        stderr_done: bool,
+        status: Option<std::process::ExitStatus>,
+        child_id: Option<u32>,
+        diagnostics: BoundedChildDiagnostics,
+        failure: Option<ChildHarnessFailure>,
+        termination_requested: bool,
+        termination_failed: bool,
+        elapsed: std::time::Duration,
+    }
+
+    impl CollectedRetainedChild {
+        fn fail(&mut self, reason: ChildHarnessFailure) {
+            if self.failure.is_none() {
+                self.failure = Some(reason);
+            }
+        }
+
+        fn read_stdout_once(&mut self) {
+            use std::io::Read;
+            if self.stdout_done {
+                return;
+            }
+            let mut bytes = [0; 4096];
+            let read = self.stdout.as_mut().unwrap().read(&mut bytes);
+            match read {
+                Ok(0) => {
+                    self.stdout_done = true;
+                    if let Err(e) = self.diagnostics.eof(false) {
+                        self.fail(ChildHarnessFailure::Diagnostics(e));
+                    }
+                }
+                Ok(n) => {
+                    if let Err(e) = self.diagnostics.feed(false, &bytes[..n]) {
+                        self.fail(ChildHarnessFailure::Diagnostics(e));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(_) => self.fail(ChildHarnessFailure::Read),
+            }
+        }
+
+        fn read_stderr_once(&mut self) {
+            use std::io::Read;
+            if self.stderr_done {
+                return;
+            }
+            let mut bytes = [0; 4096];
+            let read = self.stderr.as_mut().unwrap().read(&mut bytes);
+            match read {
+                Ok(0) => {
+                    self.stderr_done = true;
+                    if let Err(e) = self.diagnostics.eof(true) {
+                        self.fail(ChildHarnessFailure::Diagnostics(e));
+                    }
+                }
+                Ok(n) => {
+                    if let Err(e) = self.diagnostics.feed(true, &bytes[..n]) {
+                        self.fail(ChildHarnessFailure::Diagnostics(e));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
+                Err(_) => self.fail(ChildHarnessFailure::Read),
+            }
+        }
+    }
+
+    fn collect_retained_child(
+        mut command: std::process::Command,
+        case: &'static str,
+        window: std::time::Duration,
+    ) -> CollectedRetainedChild {
+        // This is ONE test-diagnostic lifetime, not a native acquisition or
+        // permission. Cleanup is inside this same start/window too.
+        let start = std::time::Instant::now();
+        let grace = std::cmp::min(window / 4, std::time::Duration::from_secs(2));
+        let stop = window.saturating_sub(grace);
+        let mut owned = CollectedRetainedChild {
+            child: None,
+            stdout: None,
+            stderr: None,
+            stdout_done: false,
+            stderr_done: false,
+            status: None,
+            child_id: None,
+            diagnostics: BoundedChildDiagnostics::new(case),
+            failure: None,
+            termination_requested: false,
+            termination_failed: false,
+            elapsed: std::time::Duration::ZERO,
+        };
+        // Root the actual directly spawned lifecycle before ANY subsequent
+        // pipe setup/read/wait/check. Never signal a remembered numeric PID.
+        match command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => owned.child = Some(child),
+            Err(_) => {
+                owned.fail(ChildHarnessFailure::Spawn);
+                owned.elapsed = start.elapsed();
+                return owned;
+            }
+        }
+        let child = owned.child.as_mut().unwrap();
+        owned.child_id = Some(child.id());
+        owned.stdout = child.stdout.take();
+        owned.stderr = child.stderr.take();
+        let profiles = match (&owned.stdout, &owned.stderr) {
+            (Some(stdout), Some(stderr)) => {
+                let first = crate::fs::fcntl_getfl(stdout).and_then(|flags| {
+                    crate::fs::fcntl_setfl(stdout, flags | crate::fs::OFlags::NONBLOCK)
+                });
+                let second = crate::fs::fcntl_getfl(stderr).and_then(|flags| {
+                    crate::fs::fcntl_setfl(stderr, flags | crate::fs::OFlags::NONBLOCK)
+                });
+                first.is_ok() && second.is_ok()
+            }
+            _ => {
+                owned.fail(ChildHarnessFailure::MissingPipe);
+                false
+            }
+        };
+        if !profiles && owned.failure.is_none() {
+            owned.fail(ChildHarnessFailure::PipeProfile);
+        }
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= stop {
+                owned.fail(ChildHarnessFailure::Deadline);
+            }
+            if elapsed >= window {
+                break;
+            }
+            // Reaping the original direct child does not establish stream EOF.
+            // A descendant/inherited writer cannot keep this loop past cap.
+            let alive = if owned.status.is_none() {
+                match owned.child.as_mut().unwrap().try_wait() {
+                    Ok(Some(status)) => {
+                        owned.status = Some(status);
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(_) => {
+                        owned.fail(ChildHarnessFailure::Wait);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if owned.failure.is_some() && alive && !owned.termination_requested {
+                owned.termination_requested = true;
+                if owned.child.as_mut().unwrap().kill().is_err() {
+                    owned.termination_failed = true;
+                }
+            }
+            // At most ONE fixed chunk per stream before the next clock check:
+            // an always-ready stdout cannot starve stderr, status or deadline.
+            if profiles {
+                if start.elapsed() < window {
+                    owned.read_stdout_once();
+                }
+                if start.elapsed() < window {
+                    owned.read_stderr_once();
+                }
+            }
+            if owned.status.is_some() && (!profiles || (owned.stdout_done && owned.stderr_done)) {
+                break;
+            }
+            if start.elapsed() < window {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        owned.elapsed = start.elapsed();
+        if owned.status.is_none() || !owned.stdout_done || !owned.stderr_done {
+            owned.fail(ChildHarnessFailure::Deadline);
+        }
+        if owned.failure.is_none() {
+            let complete = if owned
+                .status
+                .as_ref()
+                .map_or(false, |status| status.success())
+            {
+                owned.diagnostics.require_singleton_data()
+            } else {
+                owned.diagnostics.streams_complete()
+            };
+            if let Err(error) = complete {
+                owned.fail(ChildHarnessFailure::Diagnostics(error));
+            }
+        }
+        // Close readers even if a descendant holds a writer. No reader thread
+        // is detached or left waiting for EOF. Preserve an unresolved direct
+        // Child object in the returned failure; it can NEVER report completion.
+        drop(owned.stdout.take());
+        drop(owned.stderr.take());
+        if owned.status.is_some() {
+            drop(owned.child.take());
+        }
+        owned
+    }
+
+    const DIAGNOSTIC_QUIET_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_quiet_child";
+    const DIAGNOSTIC_DUAL_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_dual_child";
+    const DIAGNOSTIC_FLOOD_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_flood_child";
+    const DIAGNOSTIC_PARK_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_park_child";
+
+    #[test]
+    #[ignore = "private bounded diagnostic child"]
+    fn bounded_diagnostic_quiet_child() {
+        use std::io::Write;
+        let mut line = [b'x'; 1024];
+        line[1023] = b'\n';
+        for _ in 0..128 {
+            std::io::stderr().lock().write_all(&line).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "private bounded diagnostic child"]
+    fn bounded_diagnostic_dual_child() {
+        use std::io::Write;
+        let mut line = [b'x'; 1024];
+        line[1023] = b'\n';
+        for _ in 0..64 {
+            std::io::stdout().lock().write_all(&line).unwrap();
+            std::io::stderr().lock().write_all(&line).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "private bounded diagnostic child"]
+    fn bounded_diagnostic_flood_child() {
+        use std::io::Write;
+        let mut line = [b'x'; 1024];
+        line[1023] = b'\n';
+        for _ in 0..2048 {
+            std::io::stderr().lock().write_all(&line).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "private bounded diagnostic child"]
+    fn bounded_diagnostic_park_child() {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn diagnostic_child_command(case: &'static str) -> std::process::Command {
+        let mut command = reexec_test_command().unwrap();
+        command
+            .args([
+                "--exact",
+                case,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    #[test]
+    fn bounded_supervisor_collects_actual_stderr_and_the_exact_quiet_singleton() {
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_QUIET_CHILD),
+            DIAGNOSTIC_QUIET_CHILD,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(owned.failure, None);
+        assert!(owned.status.unwrap().success());
+        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert_eq!(owned.diagnostics.case_lines, 1);
+        assert_eq!(owned.diagnostics.summary_lines, 1);
+        assert!(owned.diagnostics.stderr.consumed >= 128 * 1024);
+        assert!(!owned.termination_requested);
+    }
+
+    #[test]
+    fn bounded_supervisor_drains_both_real_streams_without_forging_a_singleton() {
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_DUAL_CHILD),
+            DIAGNOSTIC_DUAL_CHILD,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(
+            owned.failure,
+            Some(ChildHarnessFailure::Diagnostics(
+                ChildDiagnosticError::Singleton
+            ))
+        );
+        assert!(owned.status.unwrap().success());
+        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert!(
+            owned.diagnostics.stdout.consumed >= 64 * 1024
+                && owned.diagnostics.stderr.consumed >= 64 * 1024
+        );
+        assert!(!owned.termination_requested);
+    }
+
+    #[test]
+    fn bounded_supervisor_overflow_is_a_distinct_harness_refusal_with_actual_cleanup() {
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_FLOOD_CHILD),
+            DIAGNOSTIC_FLOOD_CHILD,
+            std::time::Duration::from_secs(10),
+        );
+        assert_eq!(
+            owned.failure,
+            Some(ChildHarnessFailure::Diagnostics(
+                ChildDiagnosticError::ByteLimit
+            ))
+        );
+        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert!(owned.diagnostics.stderr.consumed > CHILD_DIAGNOSTIC_STREAM_BYTES);
+        assert!(owned.status.is_some());
+        // The actual status is separate: a requested kill can race natural
+        // exit/abort and must not be relabelled the old resource failure.
+        if !owned.termination_requested {
+            assert!(owned.status.unwrap().success());
+        }
+    }
+
+    #[test]
+    fn bounded_supervisor_deadline_keeps_termination_distinct_from_original_test_failure() {
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+            DIAGNOSTIC_PARK_CHILD,
+            std::time::Duration::from_secs(2),
+        );
+        assert_eq!(owned.failure, Some(ChildHarnessFailure::Deadline));
+        assert!(owned.termination_requested);
+        assert!(!owned.termination_failed);
+        assert!(owned.child.is_none() && owned.status.is_some());
+        assert!(owned.stdout_done && owned.stderr_done);
     }
 
     #[test]
