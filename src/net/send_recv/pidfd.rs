@@ -1410,6 +1410,13 @@ mod tests {
             Ok(())
         }
 
+        fn discard_partial_data(&mut self) {
+            self.stdout.bytes.fill(0);
+            self.stderr.bytes.fill(0);
+            self.stdout.used = 0;
+            self.stderr.used = 0;
+        }
+
         fn progress_data(&self) -> Option<[u8; 4]> {
             if self.progress_age < 512 {
                 self.progress
@@ -1683,19 +1690,133 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ChildHarnessFailure {
+        InvalidWindow,
+        Ledger,
         Spawn,
         MissingPipe,
         PipeProfile,
         Read,
         Wait,
+        ChildStatus,
         Diagnostics(ChildDiagnosticError),
         Deadline,
     }
 
+    struct DiagnosticChildLifecycle {
+        child: std::sync::Mutex<Option<std::process::Child>>,
+        start: std::time::Instant,
+        window: std::time::Duration,
+        dropped: std::sync::atomic::AtomicBool,
+        failed: std::sync::atomic::AtomicBool,
+        reaped: std::sync::atomic::AtomicBool,
+    }
+
+    const CHILD_LEDGER_ENTRIES: usize = 128;
+    const EMPTY_CHILD_LEDGER_ENTRY: std::sync::Mutex<
+        Option<std::sync::Arc<DiagnosticChildLifecycle>>,
+    > = std::sync::Mutex::new(None);
+    static CHILD_LEDGER: [std::sync::Mutex<Option<std::sync::Arc<DiagnosticChildLifecycle>>>;
+        CHILD_LEDGER_ENTRIES] = [EMPTY_CHILD_LEDGER_ENTRY; CHILD_LEDGER_ENTRIES];
+
+    fn reap_dropped_diagnostic_children() -> Result<usize, ChildHarnessFailure> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut unresolved = 0;
+        for entry in &CHILD_LEDGER {
+            let mut entry = match entry.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    unresolved += 1;
+                    continue;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ChildHarnessFailure::Ledger)
+                }
+            };
+            let Some(slot) = entry.as_ref() else {
+                continue;
+            };
+            if !slot.dropped.load(SeqCst) {
+                unresolved += 1;
+                continue;
+            }
+            let removable = {
+                let mut child = match slot.child.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        unresolved += 1;
+                        continue;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(error)) => {
+                        slot.failed.store(true, SeqCst);
+                        error.into_inner()
+                    }
+                };
+                if let Some(live) = child.as_mut() {
+                    if slot.start.elapsed() >= slot.window {
+                        slot.failed.store(true, SeqCst);
+                    }
+                    // Only terminal observation/reap. No signal, new work or
+                    // renewed deadline exists after the original expiry.
+                    match live.try_wait() {
+                        Ok(Some(_)) => {
+                            drop(child.take());
+                            slot.reaped.store(true, SeqCst);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => {
+                            slot.failed.store(true, SeqCst);
+                            false
+                        }
+                    }
+                } else {
+                    true
+                }
+            };
+            if removable {
+                drop(entry.take());
+            } else {
+                unresolved += 1;
+            }
+        }
+        Ok(unresolved)
+    }
+
+    fn reserve_diagnostic_child(
+        start: std::time::Instant,
+        window: std::time::Duration,
+    ) -> Result<std::sync::Arc<DiagnosticChildLifecycle>, ChildHarnessFailure> {
+        reap_dropped_diagnostic_children()?;
+        // Allocate BEFORE spawn. Every actual Child is then born directly in
+        // its reserved root; Drop never allocates or acquires a ledger lock.
+        let slot = std::sync::Arc::new(DiagnosticChildLifecycle {
+            child: std::sync::Mutex::new(None),
+            start,
+            window,
+            dropped: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::atomic::AtomicBool::new(false),
+            reaped: std::sync::atomic::AtomicBool::new(false),
+        });
+        for entry in &CHILD_LEDGER {
+            let mut entry = match entry.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(ChildHarnessFailure::Ledger)
+                }
+            };
+            if entry.is_none() {
+                *entry = Some(std::sync::Arc::clone(&slot));
+                return Ok(slot);
+            }
+        }
+        Err(ChildHarnessFailure::Ledger)
+    }
+
     struct CollectedRetainedChild {
-        child: Option<std::process::Child>,
-        stdout: Option<std::process::ChildStdout>,
-        stderr: Option<std::process::ChildStderr>,
+        lifecycle: Option<std::sync::Arc<DiagnosticChildLifecycle>>,
+        stdout: Option<std::fs::File>,
+        stderr: Option<std::fs::File>,
         stdout_done: bool,
         stderr_done: bool,
         status: Option<std::process::ExitStatus>,
@@ -1709,9 +1830,54 @@ mod tests {
 
     impl CollectedRetainedChild {
         fn fail(&mut self, reason: ChildHarnessFailure) {
+            self.diagnostics.discard_partial_data();
+            if let Some(slot) = &self.lifecycle {
+                slot.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if self.failure.is_none() {
                 self.failure = Some(reason);
             }
+        }
+
+        fn child_unresolved_data(&self) -> bool {
+            let Some(slot) = &self.lifecycle else {
+                return false;
+            };
+            match slot.child.try_lock() {
+                Ok(child) => child.is_some(),
+                Err(_) => true,
+            }
+        }
+
+        fn require_fixture_disposition(&mut self) -> Result<(), ChildHarnessFailure> {
+            if let Some(reason) = self.failure {
+                return Err(reason);
+            }
+            if self.child_unresolved_data() || !self.stdout_done || !self.stderr_done {
+                self.fail(ChildHarnessFailure::Deadline);
+                return Err(self.failure.unwrap());
+            }
+            if self.lifecycle.as_ref().map_or(false, |slot| {
+                slot.failed.load(std::sync::atomic::Ordering::SeqCst)
+            }) {
+                self.fail(ChildHarnessFailure::Ledger);
+                return Err(self.failure.unwrap());
+            }
+            // Child success and the singleton oracle remain separate from
+            // stream/ownership completion; a later reap cannot repair either.
+            if !self
+                .status
+                .as_ref()
+                .map_or(false, |status| status.success())
+            {
+                self.fail(ChildHarnessFailure::ChildStatus);
+                return Err(self.failure.unwrap());
+            }
+            if let Err(error) = self.diagnostics.require_singleton_data() {
+                self.fail(ChildHarnessFailure::Diagnostics(error));
+                return Err(self.failure.unwrap());
+            }
+            Ok(())
         }
 
         fn read_stdout_once(&mut self) {
@@ -1763,6 +1929,58 @@ mod tests {
         }
     }
 
+    impl Drop for CollectedRetainedChild {
+        fn drop(&mut self) {
+            self.diagnostics.discard_partial_data();
+            drop(self.stdout.take());
+            drop(self.stderr.take());
+            if let Some(slot) = &self.lifecycle {
+                // The SAME actual Child is already rooted in the fixed ledger.
+                // No allocation, blocking lock, wait, signal or PID lookup here.
+                if !slot.reaped.load(std::sync::atomic::Ordering::SeqCst) {
+                    slot.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                slot.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn spawn_in_diagnostic_root(
+        owned: &mut CollectedRetainedChild,
+        command: &mut std::process::Command,
+        start: std::time::Instant,
+        window: std::time::Duration,
+        stop: std::time::Duration,
+    ) -> Result<(), ChildHarnessFailure> {
+        let slot = reserve_diagnostic_child(start, window)?;
+        owned.lifecycle = Some(std::sync::Arc::clone(&slot));
+        if start.elapsed() >= stop {
+            return Err(ChildHarnessFailure::InvalidWindow);
+        }
+        // The SAME actual Child is born directly in the reserved root.
+        let mut child = slot
+            .child
+            .try_lock()
+            .map_err(|_| ChildHarnessFailure::Ledger)?;
+        *child = Some(command.spawn().map_err(|_| ChildHarnessFailure::Spawn)?);
+        let child = child.as_mut().unwrap();
+        owned.child_id = Some(child.id());
+        if owned.stdout.is_none() {
+            owned.stdout = child
+                .stdout
+                .take()
+                .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
+        }
+        if owned.stderr.is_none() {
+            owned.stderr = child
+                .stderr
+                .take()
+                .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
+        }
+        Ok(())
+    }
+
     fn collect_retained_child(
         mut command: std::process::Command,
         case: &'static str,
@@ -1774,7 +1992,7 @@ mod tests {
         let grace = std::cmp::min(window / 4, std::time::Duration::from_secs(2));
         let stop = window.saturating_sub(grace);
         let mut owned = CollectedRetainedChild {
-            child: None,
+            lifecycle: None,
             stdout: None,
             stderr: None,
             stdout_done: false,
@@ -1787,24 +2005,39 @@ mod tests {
             termination_failed: false,
             elapsed: std::time::Duration::ZERO,
         };
-        // Root the actual directly spawned lifecycle before ANY subsequent
-        // pipe setup/read/wait/check. Never signal a remembered numeric PID.
-        match command
+        // Reject invalid/exhausted windows before ANY spawn. A late blocking
+        // spawn/setup can still leave an unresolved child; that state cannot
+        // become completion and needs the separate retained-owner handoff.
+        if window < std::time::Duration::from_millis(100) || start.elapsed() >= stop {
+            owned.fail(ChildHarnessFailure::InvalidWindow);
+            owned.elapsed = start.elapsed();
+            return owned;
+        }
+        command
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
+            .stderr(std::process::Stdio::piped());
+        if let Err(error) = spawn_in_diagnostic_root(&mut owned, &mut command, start, window, stop)
         {
-            Ok(child) => owned.child = Some(child),
-            Err(_) => {
-                owned.fail(ChildHarnessFailure::Spawn);
-                owned.elapsed = start.elapsed();
+            owned.fail(error);
+            owned.elapsed = start.elapsed();
+            return owned;
+        }
+        drop(command);
+        supervise_retained_child(owned)
+    }
+
+    fn supervise_retained_child(mut owned: CollectedRetainedChild) -> CollectedRetainedChild {
+        let slot = match owned.lifecycle.as_ref() {
+            Some(slot) => std::sync::Arc::clone(slot),
+            None => {
+                owned.fail(ChildHarnessFailure::Ledger);
                 return owned;
             }
-        }
-        let child = owned.child.as_mut().unwrap();
-        owned.child_id = Some(child.id());
-        owned.stdout = child.stdout.take();
-        owned.stderr = child.stderr.take();
+        };
+        let start = slot.start;
+        let window = slot.window;
+        let stop =
+            window.saturating_sub(std::cmp::min(window / 4, std::time::Duration::from_secs(2)));
         let profiles = match (&owned.stdout, &owned.stderr) {
             (Some(stdout), Some(stderr)) => {
                 let first = crate::fs::fcntl_getfl(stdout).and_then(|flags| {
@@ -1833,8 +2066,19 @@ mod tests {
             }
             // Reaping the original direct child does not establish stream EOF.
             // A descendant/inherited writer cannot keep this loop past cap.
-            let alive = if owned.status.is_none() {
-                match owned.child.as_mut().unwrap().try_wait() {
+            if owned.status.is_none() {
+                let mut child = match slot.child.try_lock() {
+                    Ok(child) => child,
+                    Err(_) => {
+                        owned.fail(ChildHarnessFailure::Wait);
+                        if start.elapsed() < window {
+                            std::thread::yield_now();
+                        }
+                        continue;
+                    }
+                };
+                let child_ref = child.as_mut().unwrap();
+                let alive = match child_ref.try_wait() {
                     Ok(Some(status)) => {
                         owned.status = Some(status);
                         false
@@ -1844,14 +2088,20 @@ mod tests {
                         owned.fail(ChildHarnessFailure::Wait);
                         false
                     }
+                };
+                if owned.failure.is_some()
+                    && alive
+                    && !owned.termination_requested
+                    && start.elapsed() < window
+                {
+                    owned.termination_requested = true;
+                    if child_ref.kill().is_err() {
+                        owned.termination_failed = true;
+                    }
                 }
-            } else {
-                false
-            };
-            if owned.failure.is_some() && alive && !owned.termination_requested {
-                owned.termination_requested = true;
-                if owned.child.as_mut().unwrap().kill().is_err() {
-                    owned.termination_failed = true;
+                if owned.status.is_some() {
+                    drop(child.take());
+                    slot.reaped.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             // At most ONE fixed chunk per stream before the next clock check:
@@ -1892,12 +2142,257 @@ mod tests {
         // Close readers even if a descendant holds a writer. No reader thread
         // is detached or left waiting for EOF. Preserve an unresolved direct
         // Child object in the returned failure; it can NEVER report completion.
+        owned.diagnostics.discard_partial_data();
         drop(owned.stdout.take());
         drop(owned.stderr.take());
-        if owned.status.is_some() {
-            drop(owned.child.take());
-        }
         owned
+    }
+
+    #[test]
+    fn bounded_supervisor_rejects_invalid_windows_before_creating_a_child() {
+        for window in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_nanos(1),
+        ] {
+            let owned = collect_retained_child(
+                diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+                DIAGNOSTIC_PARK_CHILD,
+                window,
+            );
+            assert_eq!(owned.failure, Some(ChildHarnessFailure::InvalidWindow));
+            assert!(
+                !owned.child_unresolved_data()
+                    && owned.child_id.is_none()
+                    && owned.status.is_none()
+            );
+            assert!(!owned.termination_requested);
+        }
+    }
+
+    #[test]
+    fn bounded_supervisor_every_harness_refusal_discards_partial_raw_lines() {
+        for failure in [
+            ChildHarnessFailure::Deadline,
+            ChildHarnessFailure::Read,
+            ChildHarnessFailure::Wait,
+            ChildHarnessFailure::PipeProfile,
+        ] {
+            let mut owned = collect_retained_child(
+                diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+                DIAGNOSTIC_PARK_CHILD,
+                std::time::Duration::ZERO,
+            );
+            owned.failure = None;
+            owned
+                .diagnostics
+                .feed(false, b"private partial stdout")
+                .unwrap();
+            owned
+                .diagnostics
+                .feed(true, b"private partial stderr")
+                .unwrap();
+            let consumed = owned.diagnostics.consumed;
+            owned.fail(failure);
+            assert_eq!(owned.failure, Some(failure));
+            assert_eq!(owned.diagnostics.stdout.used, 0);
+            assert_eq!(owned.diagnostics.stderr.used, 0);
+            assert!(owned
+                .diagnostics
+                .stdout
+                .bytes
+                .iter()
+                .chain(owned.diagnostics.stderr.bytes.iter())
+                .all(|b| *b == 0));
+            assert_eq!(owned.diagnostics.consumed, consumed);
+            owned.fail(ChildHarnessFailure::Read);
+            assert_eq!(owned.failure, Some(failure));
+        }
+    }
+
+    const DIAGNOSTIC_STDIN_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_stdin_child";
+    const DIAGNOSTIC_LEDGER_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_ledger_child";
+
+    fn diagnostic_root_contains(slot: &std::sync::Arc<DiagnosticChildLifecycle>) -> bool {
+        CHILD_LEDGER.iter().any(|entry| {
+            entry.try_lock().map_or(false, |entry| {
+                entry
+                    .as_ref()
+                    .map_or(false, |held| std::sync::Arc::ptr_eq(held, slot))
+            })
+        })
+    }
+
+    #[test]
+    #[ignore = "private EOF-controlled lifecycle child"]
+    fn bounded_diagnostic_stdin_child() {
+        use std::io::Read;
+        assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn bounded_supervisor_drop_and_unwind_retain_the_same_child_until_actual_terminal_reap() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for unwind in [false, true] {
+            let start = std::time::Instant::now();
+            let window = std::time::Duration::from_secs(10);
+            let mut owned = collect_retained_child(
+                diagnostic_child_command(DIAGNOSTIC_STDIN_CHILD),
+                DIAGNOSTIC_STDIN_CHILD,
+                std::time::Duration::ZERO,
+            );
+            owned.failure = None;
+            let mut command = diagnostic_child_command(DIAGNOSTIC_STDIN_CHILD);
+            command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            spawn_in_diagnostic_root(&mut owned, &mut command, start, window, window).unwrap();
+            let slot = std::sync::Arc::clone(owned.lifecycle.as_ref().unwrap());
+            assert!(diagnostic_root_contains(&slot));
+            let original_start = slot.start;
+            let original_window = slot.window;
+            if unwind {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _owned = owned;
+                    std::panic::panic_any(73_u8);
+                }));
+                assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+            } else {
+                drop(owned);
+            }
+            assert!(slot.dropped.load(SeqCst) && slot.failed.load(SeqCst));
+            assert!(diagnostic_root_contains(&slot));
+            assert_eq!(slot.start, original_start);
+            assert_eq!(slot.window, original_window);
+            // Only now release the actual retained child's EOF gate. A later
+            // terminal reap must not repair this attempt's latched failure.
+            {
+                let mut child = slot.child.lock().unwrap();
+                assert!(child.is_some());
+                drop(child.as_mut().unwrap().stdin.take());
+            }
+            while diagnostic_root_contains(&slot) && start.elapsed() < window {
+                reap_dropped_diagnostic_children().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(!diagnostic_root_contains(&slot));
+            assert!(slot.reaped.load(SeqCst));
+            assert!(slot.failed.load(SeqCst));
+        }
+    }
+
+    #[test]
+    #[ignore = "private isolated bounded-ledger refusal child"]
+    fn bounded_diagnostic_ledger_child() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let start = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(10);
+        let mut reserved = Vec::new();
+        for _ in 0..CHILD_LEDGER_ENTRIES {
+            reserved.push(reserve_diagnostic_child(start, window).unwrap());
+        }
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+            DIAGNOSTIC_PARK_CHILD,
+            window,
+        );
+        assert_eq!(owned.failure, Some(ChildHarnessFailure::Ledger));
+        assert!(owned.child_id.is_none());
+        drop(owned);
+        for slot in reserved {
+            slot.failed.store(true, SeqCst);
+            slot.dropped.store(true, SeqCst);
+        }
+        assert_eq!(reap_dropped_diagnostic_children().unwrap(), 0);
+        {
+            let guards = CHILD_LEDGER
+                .iter()
+                .map(|entry| entry.lock().unwrap())
+                .collect::<Vec<_>>();
+            let owned = collect_retained_child(
+                diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+                DIAGNOSTIC_PARK_CHILD,
+                window,
+            );
+            assert_eq!(owned.failure, Some(ChildHarnessFailure::Ledger));
+            assert!(owned.child_id.is_none());
+            drop(owned);
+            drop(guards);
+        }
+        let result = std::panic::catch_unwind(|| {
+            let _guard = CHILD_LEDGER[0].lock().unwrap();
+            std::panic::panic_any(73_u8);
+        });
+        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+        let owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
+            DIAGNOSTIC_PARK_CHILD,
+            window,
+        );
+        assert_eq!(owned.failure, Some(ChildHarnessFailure::Ledger));
+        assert!(owned.child_id.is_none());
+    }
+
+    #[test]
+    fn bounded_supervisor_full_contended_and_poisoned_ledger_never_spawn() {
+        let mut owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_LEDGER_CHILD),
+            DIAGNOSTIC_LEDGER_CHILD,
+            std::time::Duration::from_secs(15),
+        );
+        owned.require_fixture_disposition().unwrap();
+        assert!(owned.status.unwrap().success());
+        assert!(!owned.child_unresolved_data());
+    }
+
+    #[test]
+    fn bounded_supervisor_held_writer_prevents_completion_after_direct_child_exit_and_wipes_partial_data(
+    ) {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let start = std::time::Instant::now();
+        let window = std::time::Duration::from_secs(5);
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer
+            .write_all(b"private partial diagnostic line")
+            .unwrap();
+        let mut owned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_QUIET_CHILD),
+            DIAGNOSTIC_QUIET_CHILD,
+            std::time::Duration::ZERO,
+        );
+        owned.failure = None;
+        owned.stderr = Some(std::fs::File::from(std::os::unix::io::OwnedFd::from(
+            reader,
+        )));
+        let mut command = diagnostic_child_command(DIAGNOSTIC_QUIET_CHILD);
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        spawn_in_diagnostic_root(&mut owned, &mut command, start, window, window).unwrap();
+        drop(command);
+        let mut owned = supervise_retained_child(owned);
+        assert_eq!(owned.failure, Some(ChildHarnessFailure::Deadline));
+        assert!(owned.status.unwrap().success());
+        assert!(!owned.child_unresolved_data() && owned.stdout_done && !owned.stderr_done);
+        assert!(!owned.termination_requested);
+        assert_eq!(owned.diagnostics.stderr.consumed, 31);
+        assert!(owned
+            .diagnostics
+            .stdout
+            .bytes
+            .iter()
+            .chain(owned.diagnostics.stderr.bytes.iter())
+            .all(|b| *b == 0));
+        assert_eq!(owned.diagnostics.stdout.used, 0);
+        assert_eq!(owned.diagnostics.stderr.used, 0);
+        assert_eq!(
+            owned.require_fixture_disposition(),
+            Err(ChildHarnessFailure::Deadline)
+        );
+        drop(writer);
     }
 
     const DIAGNOSTIC_QUIET_CHILD: &str =
@@ -1974,7 +2469,7 @@ mod tests {
         );
         assert_eq!(owned.failure, None);
         assert!(owned.status.unwrap().success());
-        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert!(!owned.child_unresolved_data() && owned.stdout_done && owned.stderr_done);
         assert_eq!(owned.diagnostics.case_lines, 1);
         assert_eq!(owned.diagnostics.summary_lines, 1);
         assert!(owned.diagnostics.stderr.consumed >= 128 * 1024);
@@ -1995,7 +2490,7 @@ mod tests {
             ))
         );
         assert!(owned.status.unwrap().success());
-        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert!(!owned.child_unresolved_data() && owned.stdout_done && owned.stderr_done);
         assert!(
             owned.diagnostics.stdout.consumed >= 64 * 1024
                 && owned.diagnostics.stderr.consumed >= 64 * 1024
@@ -2016,7 +2511,7 @@ mod tests {
                 ChildDiagnosticError::ByteLimit
             ))
         );
-        assert!(owned.child.is_none() && owned.stdout_done && owned.stderr_done);
+        assert!(!owned.child_unresolved_data() && owned.stdout_done && owned.stderr_done);
         assert!(owned.diagnostics.stderr.consumed > CHILD_DIAGNOSTIC_STREAM_BYTES);
         assert!(owned.status.is_some());
         // The actual status is separate: a requested kill can race natural
@@ -2036,7 +2531,7 @@ mod tests {
         assert_eq!(owned.failure, Some(ChildHarnessFailure::Deadline));
         assert!(owned.termination_requested);
         assert!(!owned.termination_failed);
-        assert!(owned.child.is_none() && owned.status.is_some());
+        assert!(!owned.child_unresolved_data() && owned.status.is_some());
         assert!(owned.stdout_done && owned.stderr_done);
     }
 
