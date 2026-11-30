@@ -1954,12 +1954,11 @@ mod tests {
         }
 
         fn read_stdout_once(&mut self) {
-            use std::io::Read;
             if self.stdout_done {
                 return;
             }
             let mut bytes = [0; 4096];
-            let read = self.stdout.as_mut().unwrap().read(&mut bytes);
+            let read = std::io::Read::read(self.stdout.as_mut().unwrap(), &mut bytes);
             match read {
                 Ok(0) => {
                     self.stdout_done = true;
@@ -1978,12 +1977,11 @@ mod tests {
         }
 
         fn read_stderr_once(&mut self) {
-            use std::io::Read;
             if self.stderr_done {
                 return;
             }
             let mut bytes = [0; 4096];
-            let read = self.stderr.as_mut().unwrap().read(&mut bytes);
+            let read = std::io::Read::read(self.stderr.as_mut().unwrap(), &mut bytes);
             match read {
                 Ok(0) => {
                     self.stderr_done = true;
