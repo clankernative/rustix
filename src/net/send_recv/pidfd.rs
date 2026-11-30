@@ -2904,6 +2904,9 @@ mod tests {
                         let result = checked;
                         retained_test_progress(iteration, profile, cut, 1);
                         if cut == 3 {
+                            // This cut is AFTER actual successful validation,
+                            // never an ignored Err followed by a caller panic.
+                            assert_eq!(result, Ok(()));
                             std::panic::panic_any(73_u8);
                         }
                         returned = Some(result);
@@ -3184,6 +3187,9 @@ mod tests {
                         let result = attempt.validate_received_data(1, flags, profile);
                         retained_test_progress(iteration as u8, profile_index, cut as u8, 1);
                         if cut == 3 {
+                            // This cut is AFTER actual successful validation,
+                            // never an ignored Err followed by a caller panic.
+                            assert_eq!(result, Ok(()));
                             std::panic::panic_any(73_u8);
                         }
                         returned = Some(result);
