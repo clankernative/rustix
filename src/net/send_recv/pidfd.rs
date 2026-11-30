@@ -2315,7 +2315,8 @@ mod tests {
 
     fn diagnostic_root_contains(slot: &std::sync::Arc<DiagnosticChildLifecycle>) -> bool {
         CHILD_LEDGER.iter().any(|entry| {
-            entry.try_lock().map_or(false, |entry| {
+            entry.try_lock().map_or(true, |entry| {
+                // Contended/poisoned inspection is UNKNOWN, never absence.
                 entry
                     .as_ref()
                     .map_or(false, |held| std::sync::Arc::ptr_eq(held, slot))
@@ -2418,10 +2419,12 @@ mod tests {
         }
         assert_eq!(reap_dropped_diagnostic_children().unwrap(), 0);
         {
+            let probe = reserve_diagnostic_child(start, window).unwrap();
             let guards = CHILD_LEDGER
                 .iter()
                 .map(|entry| entry.lock().unwrap())
                 .collect::<Vec<_>>();
+            assert!(diagnostic_root_contains(&probe));
             let owned = collect_retained_child(
                 diagnostic_child_command(DIAGNOSTIC_PARK_CHILD),
                 DIAGNOSTIC_PARK_CHILD,
@@ -2431,6 +2434,8 @@ mod tests {
             assert!(owned.child_id.is_none());
             drop(owned);
             drop(guards);
+            probe.dropped.store(true, SeqCst);
+            assert_eq!(reap_dropped_diagnostic_children().unwrap(), 0);
         }
         // A different successful child cannot hide an abandoned live root.
         // Keep the actual child blocked on its retained stdin, not a PID or
