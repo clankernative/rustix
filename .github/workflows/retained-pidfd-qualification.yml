@@ -214,8 +214,10 @@ jobs:
                 retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop; do
                 name="net::send_recv::pidfd::tests::$case"
                 log="$evidence/$case.log"
+                # Capture parent libtest output so the named FAIL stays one line.
+                # Nested fixture children retain their own original nocapture/limits.
                 set +e
-                cargo +1.100.0 test --locked --lib --package rustix@1.1.5 --message-format=json-render-diagnostics --features '${{ matrix.features }}' "$name" -- --exact --nocapture --test-threads=1 2>&1 | jq -Rr --arg package "$package_id" '
+                cargo +1.100.0 test --locked --lib --package rustix@1.1.5 --message-format=json-render-diagnostics --features '${{ matrix.features }}' "$name" -- --exact --test-threads=1 2>&1 | jq -Rr --arg package "$package_id" '
                   (fromjson? // .) | if type == "object" then
                     if .reason == "build-script-executed" and .package_id == $package then
                       .cfgs[] | select(. == "linux_raw" or . == "libc") | "RUSTIX_SELECTED_BACKEND " + .
