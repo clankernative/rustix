@@ -2934,6 +2934,214 @@ mod tests {
         assert_eq!(unwinds, 6);
     }
 
+    // Diagnostic child-only reporting comparator, never a panic converter.
+    // The original default-hook fixtures and every original oracle stay intact.
+    fn install_closed_child_panic_hook_comparator() {
+        std::panic::set_hook(std::boxed::Box::new(|info| {
+            use std::io::Write;
+            let line: &[u8] = if info.payload().downcast_ref::<u8>() == Some(&73_u8) {
+                b"RUSTIX_CLOSED_CHILD_PANIC expected73\n"
+            } else {
+                b"RUSTIX_CLOSED_CHILD_PANIC unexpected\n"
+            };
+            // A diagnostic write failure must not replace the actual payload.
+            let _ = std::io::stderr().lock().write_all(line);
+        }));
+    }
+
+    #[test]
+    fn closed_child_hook_does_not_replace_an_unexpected_panic_payload() {
+        const CASE: &str = "net::send_recv::pidfd::tests::closed_child_hook_does_not_replace_an_unexpected_panic_payload";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        install_closed_child_panic_hook_comparator();
+        let actual = std::panic::catch_unwind(|| std::panic::panic_any(19_u16));
+        let payload = actual.unwrap_err();
+        assert!(payload.downcast_ref::<u8>().is_none());
+        assert_eq!(*payload.downcast::<u16>().unwrap(), 19_u16);
+    }
+
+    #[test]
+    fn singleton_fallible_unwind_with_closed_child_hook_comparator() {
+        const CASE : & str = "net::send_recv::pidfd::tests::singleton_fallible_unwind_with_closed_child_hook_comparator" ;
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        install_closed_child_panic_hook_comparator();
+        let mut visits = 0_u8;
+        let mut unwinds = 0_u8;
+        for iteration in 0..2 {
+            for profile in 0..3 {
+                for cut in 0..4 {
+                    let checked: Result<(), RecvPidfdError> = match cut {
+                        0 => Err(RecvPidfdError::Truncated),
+                        1 if profile == 0 => Err(RecvPidfdError::UnexpectedAncillary),
+                        1 => Err(RecvPidfdError::RightsCountMismatch),
+                        2 => Err(RecvPidfdError::DescriptorNotCloexec),
+                        _ => Ok(()),
+                    };
+                    let mut returned = None;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        visits += 1;
+                        retained_test_progress(iteration, profile, cut, 0);
+                        let result = checked;
+                        retained_test_progress(iteration, profile, cut, 1);
+                        if cut == 3 {
+                            assert_eq!(result, Ok(()));
+                            std::panic::panic_any(73_u8);
+                        }
+                        returned = Some(result);
+                    }));
+                    retained_test_progress(iteration, profile, cut, 2);
+                    if cut == 3 {
+                        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        assert!(
+                            returned.is_none(),
+                            "unwind must not publish a normal result"
+                        );
+                        unwinds += 1;
+                    } else {
+                        result.unwrap();
+                        assert_eq!(
+                            returned.expect("normal return must publish its actual result"),
+                            checked
+                        );
+                    }
+                    retained_test_progress(iteration, profile, cut, 3);
+                }
+            }
+        }
+        assert_eq!(visits, 24);
+        assert_eq!(unwinds, 6);
+    }
+
+    #[test]
+    fn retained_private_unwind_with_closed_child_hook_comparator() {
+        const CASE : & str = "net::send_recv::pidfd::tests::retained_private_unwind_with_closed_child_hook_comparator" ;
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        install_closed_child_panic_hook_comparator();
+        for iteration in 0..2 {
+            for profile in [
+                PidfdReceiveProfile::NoRights,
+                PidfdReceiveProfile::OneRight,
+                PidfdReceiveProfile::TwoRights,
+            ] {
+                let profile_index = match profile {
+                    PidfdReceiveProfile::NoRights => 0,
+                    PidfdReceiveProfile::OneRight => 1,
+                    PidfdReceiveProfile::TwoRights => 2,
+                    PidfdReceiveProfile::FourRights => {
+                        unreachable!("existing three-profile schedule")
+                    }
+                };
+                for cut in 0..4 {
+                    let mut attempt = PidfdReceiveAttempt::new();
+                    let (process, process_peer) = endpoint();
+                    let mut peers = vec![process_peer];
+                    if cut == 2 && profile == PidfdReceiveProfile::NoRights {
+                        io::fcntl_setfd(&process, io::FdFlags::empty()).unwrap();
+                    }
+                    owned_record(&mut attempt.control, SCM_PIDFD, process);
+                    credential_record(&mut attempt.control, 0);
+                    let count = match profile {
+                        PidfdReceiveProfile::NoRights => 0,
+                        PidfdReceiveProfile::OneRight => 1,
+                        PidfdReceiveProfile::TwoRights => 2,
+                        PidfdReceiveProfile::FourRights => {
+                            unreachable!("existing three-profile schedule")
+                        }
+                    };
+                    let mut descriptors = Vec::new();
+                    for index in 0..count {
+                        let (right, peer) = endpoint();
+                        if cut == 2 && index + 1 == count {
+                            io::fcntl_setfd(&right, io::FdFlags::empty()).unwrap();
+                        }
+                        peers.push(peer);
+                        descriptors.push(right);
+                    }
+                    if !descriptors.is_empty() {
+                        rights::owned_rights(&mut attempt.control, descriptors);
+                    }
+                    if cut == 1 {
+                        let (extra, peer) = endpoint();
+                        peers.push(peer);
+                        owned_record(&mut attempt.control, SCM_RIGHTS, extra);
+                    }
+                    let mut returned = None;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let flags = if cut == 0 {
+                            ReturnFlags::TRUNC
+                        } else {
+                            ReturnFlags::empty()
+                        };
+                        retained_test_progress(iteration as u8, profile_index, cut as u8, 0);
+                        let result = attempt.validate_received_data(1, flags, profile);
+                        retained_test_progress(iteration as u8, profile_index, cut as u8, 1);
+                        if cut == 3 {
+                            assert_eq!(result, Ok(()));
+                            std::panic::panic_any(73_u8);
+                        }
+                        returned = Some(result);
+                    }));
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 2);
+                    if cut == 3 {
+                        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        assert!(
+                            returned.is_none(),
+                            "unwind must not publish a normal result"
+                        );
+                    } else {
+                        result.unwrap();
+                        let error = returned
+                            .expect("normal return must publish its actual validation result")
+                            .unwrap_err();
+                        assert_eq!(
+                            error,
+                            match cut {
+                                0 => RecvPidfdError::Truncated,
+                                1 if count == 0 => RecvPidfdError::UnexpectedAncillary,
+                                1 => RecvPidfdError::RightsCountMismatch,
+                                _ => RecvPidfdError::DescriptorNotCloexec,
+                            }
+                        );
+                    }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 3);
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    attempt.refuse();
+                    assert!(attempt.take_validated_data().is_none());
+                    assert!(attempt.take_validated_data().is_none());
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 4);
+                    drop(attempt);
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 5);
+                    for peer in peers {
+                        closed(peer);
+                    }
+                    retained_test_progress(iteration as u8, profile_index, cut as u8, 6);
+                }
+            }
+        }
+        let mut fresh = PidfdReceiveAttempt::new();
+        assert!(fresh.take_validated_data().is_none());
+        let (socket, _) = endpoint();
+        assert!(matches!(
+            fresh.receive_once(
+                socket,
+                &mut [IoSliceMut::new(&mut [0])],
+                PidfdReceiveProfile::NoRights
+            ),
+            Err(RecvPidfdError::AttemptSpent)
+        ));
+    }
+
     fn actual_probe_guard(source: &str, indent: usize, name: &str, kernel: bool) -> bool {
         let needle = format!("\n{}fn {name}() {{", " ".repeat(indent));
         let Some((_, body)) = source.split_once(&needle) else {
@@ -3017,6 +3225,9 @@ mod tests {
                 "singleton_fallible_std_unwind_is_caught_without_any_received_resources",
                 false,
             ),
+            (4, "singleton_fallible_unwind_with_closed_child_hook_comparator", false),
+            (4, "retained_private_unwind_with_closed_child_hook_comparator", false),
+            (4, "closed_child_hook_does_not_replace_an_unexpected_panic_payload", false),
             (4, "actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody", true),
             (4, "actual_four_right_profile_refuses_every_wrong_count_and_legacy_profiles_refuse_four", true),
             (4, "retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop", false),
