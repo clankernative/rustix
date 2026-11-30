@@ -41,3 +41,19 @@ The eleventh control changes only the safe control model's residence to a Box
 allocated before the same catch. The held object, call, checks, panics and socket
 probes stay the same. It compares residency only; even a pass would not qualify
 or authorize a receiver harness/production change.
+
+The final bounded code-generation comparison retains those four baseline cells
+and adds only optimization-3 cells for both compilers with explicit
+`-C force-frame-pointers=yes -C force-unwind-tables=yes`. The eleven Rust models
+and all 24/6/96 oracles are unchanged. Each compiler's actual `-C help` output
+must list both options; unknown or rejected options fail the cell. Exact
+compiler arguments are retained with compiler, runner, sysroot, inputs and ELF
+identities. Baseline and explicit-option artifacts have distinct names.
+
+The [rustc code-generation reference](https://doc.rust-lang.org/rustc/codegen-options/index.html)
+documents these options as forcing frame pointers and unwind-table generation.
+This tests a compiler condition only. A pass does not authorize those flags in
+the real receiver or required CI, change panic policy or a pin, attribute the
+actual receiver failure, or replace any original failed baseline. This is the
+last planned std-only matrix extension; actual failure localization remains
+required afterwards.

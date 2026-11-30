@@ -13,6 +13,14 @@ jobs:
       matrix:
         rust: ["1.65.0", "1.100.0"]
         opt: [0, 3]
+        condition: [baseline]
+        include:
+          - rust: "1.65.0"
+            opt: 3
+            condition: force_frame_and_tables
+          - rust: "1.100.0"
+            opt: 3
+            condition: force_frame_and_tables
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -21,6 +29,7 @@ jobs:
         env:
           TOOLCHAIN: ${{ matrix.rust }}
           OPT_LEVEL: ${{ matrix.opt }}
+          CODEGEN_CONDITION: ${{ matrix.condition }}
         run: |
           set -euo pipefail
           umask 077
@@ -32,6 +41,7 @@ jobs:
           cp diagnostics/ppc-unwind-layout.rs /tmp/ppc-std-diagnostic/source.rs
           sha256sum diagnostics/ppc-unwind-layout.rs .github/workflows/ppc-unwind-layout-diagnostic.yml > /tmp/ppc-std-diagnostic/input-sha256.txt
           rustc +"$TOOLCHAIN" --version --verbose > /tmp/ppc-std-diagnostic/rustc.txt
+          rustc +"$TOOLCHAIN" -C help > /tmp/ppc-std-diagnostic/codegen-options.txt
           powerpc-linux-gnu-gcc --version > /tmp/ppc-std-diagnostic/gcc.txt
           qemu-ppc --version > /tmp/ppc-std-diagnostic/qemu.txt
           compiler="$(rustup which --toolchain "$TOOLCHAIN" rustc)"
@@ -39,13 +49,30 @@ jobs:
           standard="$(rustc +"$TOOLCHAIN" --print sysroot)"
           find "$standard/lib/rustlib/powerpc-unknown-linux-gnu/lib" -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/ppc-std-diagnostic/target-stdlib-sha256.txt
           find /usr/powerpc-linux-gnu/lib -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/ppc-std-diagnostic/sysroot-sha256.txt
-          rustc +"$TOOLCHAIN" --edition=2021 --test diagnostics/ppc-unwind-layout.rs \
-            --target=powerpc-unknown-linux-gnu -C linker=powerpc-linux-gnu-gcc \
-            -C opt-level="$OPT_LEVEL" -o /tmp/ppc-std-diagnostic/selected-test-executable
+          arguments=(--edition=2021 --test diagnostics/ppc-unwind-layout.rs
+            --target=powerpc-unknown-linux-gnu -C linker=powerpc-linux-gnu-gcc
+            -C "opt-level=$OPT_LEVEL" -o /tmp/ppc-std-diagnostic/selected-test-executable)
+          case "$CODEGEN_CONDITION" in
+            baseline) ;;
+            force_frame_and_tables)
+              test "$OPT_LEVEL" = 3
+              grep -E '^[[:space:]]*-C force-frame-pointers=' /tmp/ppc-std-diagnostic/codegen-options.txt
+              grep -E '^[[:space:]]*-C force-unwind-tables=' /tmp/ppc-std-diagnostic/codegen-options.txt
+              arguments+=(-C force-frame-pointers=yes -C force-unwind-tables=yes)
+              ;;
+            *) exit 1 ;;
+          esac
+          # These are the explicit compiler arguments, never process/env diagnostics.
+          python3 - "$compiler" "${arguments[@]}" <<'PY_ARGUMENTS'
+          import json,pathlib,sys
+          pathlib.Path('/tmp/ppc-std-diagnostic/compile-arguments.json').write_text(json.dumps(sys.argv[1:],indent=2)+'\n')
+          PY_ARGUMENTS
+          rustc +"$TOOLCHAIN" "${arguments[@]}"
       - name: Execute each independent case once and preserve closed observations
         env:
           TOOLCHAIN: ${{ matrix.rust }}
           OPT_LEVEL: ${{ matrix.opt }}
+          CODEGEN_CONDITION: ${{ matrix.condition }}
         run: |
           python3 - <<'PY'
           import hashlib,itertools,json,os,pathlib,re,resource,stat,subprocess,time
@@ -103,7 +130,7 @@ jobs:
               if not stat.S_ISREG(metadata.st_mode) or executable.is_symlink() or metadata.st_size>134217728:raise ValueError()
               data=executable.read_bytes()
               if len(data)!=metadata.st_size or data[:6]!=b'\x7fELF\x01\x02' or int.from_bytes(data[18:20],'big')!=20:raise ValueError()
-              result.update({'toolchain':os.environ['TOOLCHAIN'],'optimization':os.environ['OPT_LEVEL'],'target':'powerpc-unknown-linux-gnu','child_environment_names':sorted(environment),'backtrace':'full/default hook','expected_cases':cases,'selected_elf_sha256':hashlib.sha256(data).hexdigest()})
+              result.update({'toolchain':os.environ['TOOLCHAIN'],'optimization':os.environ['OPT_LEVEL'],'codegen_condition':os.environ['CODEGEN_CONDITION'],'compile_arguments':json.loads((root/'compile-arguments.json').read_text()),'target':'powerpc-unknown-linux-gnu','child_environment_names':sorted(environment),'backtrace':'full/default hook','expected_cases':cases,'selected_elf_sha256':hashlib.sha256(data).hexdigest()})
               row,texts=run_child('listing',['--list']);records.append(row)
               listing_ok=row['failure'] is None and row['same_child_reaped'] and row['returncode']==0 and len(texts)==2 and texts[1]=='' and sorted(re.findall(r'^([a-z_0-9]+): test$',texts[0],re.M))==cases
               row['exact_listing']=listing_ok
@@ -138,7 +165,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ppc-std-${{ matrix.rust }}-opt${{ matrix.opt }}-${{ github.run_id }}
+          name: ppc-std-${{ matrix.rust }}-opt${{ matrix.opt }}-${{ matrix.condition }}-${{ github.run_id }}
           path: |
             /tmp/ppc-std-diagnostic/*.txt
             /tmp/ppc-std-diagnostic/*.json
