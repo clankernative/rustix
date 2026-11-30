@@ -50,7 +50,7 @@ jobs:
           python3 - <<'PY'
           import hashlib,itertools,json,os,pathlib,re,resource,stat,subprocess,time
           root=pathlib.Path('/tmp/ppc-std-diagnostic');frames=[];records=[]
-          cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return']
+          cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return','unit_return_with_outer_resources_and_phase']
           environment={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
           executable=root/'selected-test-executable';runner=['/usr/bin/qemu-ppc','-L','/usr/powerpc-linux-gnu',str(executable)]
           result={'scope':'Independent std-only model; NOT actual error ABI, receiver/native/MSRV qualification or old failure clearance','records':records,'all_controls_pass':False,'parent_failure':None}
@@ -119,7 +119,7 @@ jobs:
                       row.update({'exact_singleton':singleton,'exact_progress_order':progress==expected,'progress_count':len(progress),'expected_caught_unwinds':6,'actual_done_counters':done,'layout_model':re.findall(r'^STD_LAYOUT ([0-9]{1,4}) ([0-9]{1,4})$',stderr,re.M)})
                       row['case_pass']=row['failure'] is None and row['returncode']==0 and row['same_child_reaped'] and not row['termination_requested'] and singleton and done==[('24','6')] and progress==expected
                       if not row['same_child_reaped'] or row['launch_outcome_unknown']:break
-                  result['all_controls_pass']=len(records)==9 and all(row.get('case_pass',False) for row in records[1:])
+                  result['all_controls_pass']=len(records)==10 and all(row.get('case_pass',False) for row in records[1:])
           except BaseException:
               result['parent_failure']='closed_parent_failure';result['all_controls_pass']=False
           finally:
