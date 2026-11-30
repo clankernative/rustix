@@ -1710,9 +1710,13 @@ mod tests {
         dropped: std::sync::atomic::AtomicBool,
         failed: std::sync::atomic::AtomicBool,
         reaped: std::sync::atomic::AtomicBool,
+        launched: std::sync::atomic::AtomicBool,
+        quarantined: std::sync::atomic::AtomicBool,
     }
 
     const CHILD_LEDGER_ENTRIES: usize = 128;
+    static ABANDONED_DIAGNOSTIC_CHILDREN: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     const EMPTY_CHILD_LEDGER_ENTRY: std::sync::Mutex<
         Option<std::sync::Arc<DiagnosticChildLifecycle>>,
     > = std::sync::Mutex::new(None);
@@ -1775,6 +1779,9 @@ mod tests {
                 }
             };
             if removable {
+                if slot.quarantined.swap(false, SeqCst) {
+                    ABANDONED_DIAGNOSTIC_CHILDREN.fetch_sub(1, SeqCst);
+                }
                 drop(entry.take());
             } else {
                 unresolved += 1;
@@ -1797,6 +1804,8 @@ mod tests {
             dropped: std::sync::atomic::AtomicBool::new(false),
             failed: std::sync::atomic::AtomicBool::new(false),
             reaped: std::sync::atomic::AtomicBool::new(false),
+            launched: std::sync::atomic::AtomicBool::new(false),
+            quarantined: std::sync::atomic::AtomicBool::new(false),
         });
         for entry in &CHILD_LEDGER {
             let mut entry = match entry.try_lock() {
@@ -1851,6 +1860,34 @@ mod tests {
             }
         }
 
+        fn require_abandoned_root_drain(&mut self) -> Result<(), ChildHarnessFailure> {
+            let slot = match self.lifecycle.as_ref() {
+                Some(slot) => std::sync::Arc::clone(slot),
+                None => {
+                    self.fail(ChildHarnessFailure::Ledger);
+                    return Err(self.failure.unwrap());
+                }
+            };
+            loop {
+                if let Err(error) = reap_dropped_diagnostic_children() {
+                    self.fail(error);
+                    return Err(self.failure.unwrap());
+                }
+                self.elapsed = slot.start.elapsed();
+                if self.elapsed >= slot.window {
+                    self.fail(ChildHarnessFailure::Deadline);
+                    return Err(self.failure.unwrap());
+                }
+                // Other active captures still own their roots and must meet
+                // this SAME rule before their own success. Abandoned ones
+                // cannot be ignored, even when this local child is resolved.
+                if ABANDONED_DIAGNOSTIC_CHILDREN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
         fn require_fixture_disposition(&mut self) -> Result<(), ChildHarnessFailure> {
             if let Some(reason) = self.failure {
                 return Err(reason);
@@ -1877,6 +1914,17 @@ mod tests {
             }
             if let Err(error) = self.diagnostics.require_singleton_data() {
                 self.fail(ChildHarnessFailure::Diagnostics(error));
+                return Err(self.failure.unwrap());
+            }
+            self.require_abandoned_root_drain()?;
+            if self
+                .lifecycle
+                .as_ref()
+                .unwrap()
+                .failed
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.fail(ChildHarnessFailure::Ledger);
                 return Err(self.failure.unwrap());
             }
             Ok(())
@@ -1941,6 +1989,14 @@ mod tests {
                 // No allocation, blocking lock, wait, signal or PID lookup here.
                 if !slot.reaped.load(std::sync::atomic::Ordering::SeqCst) {
                     slot.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if slot.launched.load(std::sync::atomic::Ordering::SeqCst)
+                        && !slot
+                            .quarantined
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        ABANDONED_DIAGNOSTIC_CHILDREN
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
                 slot.dropped
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1975,6 +2031,8 @@ mod tests {
                 .try_lock()
                 .map_err(|_| ChildHarnessFailure::Ledger)?;
             *child = Some(command.spawn().map_err(|_| ChildHarnessFailure::Spawn)?);
+            slot.launched
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             let child = child.as_mut().unwrap();
             owned.child_id = Some(child.id());
             if owned.stdout.is_none() {
@@ -2353,6 +2411,63 @@ mod tests {
             drop(owned);
             drop(guards);
         }
+        // A different successful child cannot hide an abandoned live root.
+        // Keep the actual child blocked on its retained stdin, not a PID or
+        // synthetic ledger row. Only the explicit EOF below releases it.
+        let abandoned_start = std::time::Instant::now();
+        let mut abandoned = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_STDIN_CHILD),
+            DIAGNOSTIC_STDIN_CHILD,
+            std::time::Duration::ZERO,
+        );
+        abandoned.failure = None;
+        let mut command = diagnostic_child_command(DIAGNOSTIC_STDIN_CHILD);
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        spawn_in_diagnostic_root(
+            &mut abandoned,
+            &mut command,
+            abandoned_start,
+            window,
+            window,
+        )
+        .unwrap();
+        let root = std::sync::Arc::clone(abandoned.lifecycle.as_ref().unwrap());
+        drop(command);
+        drop(abandoned);
+        assert!(root.quarantined.load(SeqCst));
+        assert_eq!(ABANDONED_DIAGNOSTIC_CHILDREN.load(SeqCst), 1);
+        let mut separate = collect_retained_child(
+            diagnostic_child_command(DIAGNOSTIC_QUIET_CHILD),
+            DIAGNOSTIC_QUIET_CHILD,
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(separate.failure, None);
+        assert!(separate.status.unwrap().success());
+        assert_eq!(
+            separate.require_fixture_disposition(),
+            Err(ChildHarnessFailure::Deadline)
+        );
+        assert!(root.quarantined.load(SeqCst));
+        {
+            let mut child = root.child.lock().unwrap();
+            drop(child.as_mut().unwrap().stdin.take());
+        }
+        while diagnostic_root_contains(&root) && abandoned_start.elapsed() < window {
+            reap_dropped_diagnostic_children().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!diagnostic_root_contains(&root));
+        assert!(root.reaped.load(SeqCst) && root.failed.load(SeqCst));
+        assert_eq!(ABANDONED_DIAGNOSTIC_CHILDREN.load(SeqCst), 0);
+        // Neither the original abandoned attempt nor the separate expired
+        // attempt becomes success when cleanup finally finishes.
+        assert_eq!(
+            separate.require_fixture_disposition(),
+            Err(ChildHarnessFailure::Deadline)
+        );
         let result = std::panic::catch_unwind(|| {
             let _guard = CHILD_LEDGER[0].lock().unwrap();
             std::panic::panic_any(73_u8);
@@ -2494,12 +2609,13 @@ mod tests {
 
     #[test]
     fn bounded_supervisor_collects_actual_stderr_and_the_exact_quiet_singleton() {
-        let owned = collect_retained_child(
+        let mut owned = collect_retained_child(
             diagnostic_child_command(DIAGNOSTIC_QUIET_CHILD),
             DIAGNOSTIC_QUIET_CHILD,
             std::time::Duration::from_secs(10),
         );
         assert_eq!(owned.failure, None);
+        owned.require_fixture_disposition().unwrap();
         assert!(owned.status.unwrap().success());
         assert!(!owned.child_unresolved_data() && owned.stdout_done && owned.stderr_done);
         assert_eq!(owned.diagnostics.case_lines, 1);
