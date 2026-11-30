@@ -1888,6 +1888,29 @@ mod tests {
             }
         }
 
+        fn require_unsupported_disposition(&mut self) -> Result<(), ChildHarnessFailure> {
+            if let Some(reason) = self.failure {
+                return Err(reason);
+            }
+            if self.status.as_ref().and_then(|status| status.code())
+                != Some(UNSUPPORTED_FIXTURE_EXIT)
+            {
+                self.fail(ChildHarnessFailure::ChildStatus);
+                return Err(self.failure.unwrap());
+            }
+            if self.child_unresolved_data()
+                || !self.stdout_done
+                || !self.stderr_done
+                || self.lifecycle.as_ref().map_or(true, |slot| {
+                    slot.failed.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            {
+                self.fail(ChildHarnessFailure::Ledger);
+                return Err(self.failure.unwrap());
+            }
+            self.require_abandoned_root_drain()
+        }
+
         fn require_fixture_disposition(&mut self) -> Result<(), ChildHarnessFailure> {
             if let Some(reason) = self.failure {
                 return Err(reason);
@@ -2542,6 +2565,56 @@ mod tests {
         drop(writer);
     }
 
+    const DIAGNOSTIC_EXIT_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_exit_child";
+    const DIAGNOSTIC_UNSUPPORTED_CHILD: &str =
+        "net::send_recv::pidfd::tests::bounded_diagnostic_unsupported_child";
+
+    #[test]
+    #[ignore = "private nonzero-exit diagnostic child"]
+    fn bounded_diagnostic_exit_child() {
+        std::process::exit(9);
+    }
+
+    #[test]
+    #[ignore = "private unsupported-exit diagnostic child"]
+    fn bounded_diagnostic_unsupported_child() {
+        std::process::exit(UNSUPPORTED_FIXTURE_EXIT);
+    }
+
+    #[test]
+    fn bounded_supervisor_nonzero_and_unsupported_keep_real_status_and_require_cleanup() {
+        for (case, code) in [
+            (DIAGNOSTIC_EXIT_CHILD, 9),
+            (DIAGNOSTIC_UNSUPPORTED_CHILD, UNSUPPORTED_FIXTURE_EXIT),
+        ] {
+            let mut output = collect_retained_child(
+                diagnostic_child_command(case),
+                case,
+                std::time::Duration::from_secs(10),
+            );
+            assert_eq!(output.failure, None);
+            assert_eq!(output.status.unwrap().code(), Some(code));
+            assert!(!output.child_unresolved_data() && output.stdout_done && output.stderr_done);
+            assert!(!output.termination_requested);
+            // A real unsupported exit is not a successful singleton. Its
+            // separate disposition requires actual closure and original cap.
+            if code == UNSUPPORTED_FIXTURE_EXIT {
+                output.require_unsupported_disposition().unwrap();
+            }
+            assert_eq!(
+                output.require_fixture_disposition(),
+                Err(ChildHarnessFailure::ChildStatus)
+            );
+            assert_eq!(output.failure, Some(ChildHarnessFailure::ChildStatus));
+            // Even the unsupported route cannot repair a latched failure.
+            assert_eq!(
+                output.require_unsupported_disposition(),
+                Err(ChildHarnessFailure::ChildStatus)
+            );
+        }
+    }
+
     const DIAGNOSTIC_QUIET_CHILD: &str =
         "net::send_recv::pidfd::tests::bounded_diagnostic_quiet_child";
     const DIAGNOSTIC_DUAL_CHILD: &str =
@@ -2956,19 +3029,7 @@ mod tests {
             // Unsupported remains nonqualification, but never excuses an
             // unresolved child, failed collection, missing EOF or abandoned
             // root. It does not use the successful singleton oracle.
-            if output.failure.is_some()
-                || output.child_unresolved_data()
-                || !output.stdout_done
-                || !output.stderr_done
-                || output.lifecycle.as_ref().map_or(true, |slot| {
-                    slot.failed.load(std::sync::atomic::Ordering::SeqCst)
-                })
-            {
-                output.fail(ChildHarnessFailure::Ledger);
-                Err(output.failure.unwrap())
-            } else {
-                output.require_abandoned_root_drain()
-            }
+            output.require_unsupported_disposition()
         } else {
             output.require_fixture_disposition()
         };
@@ -3001,7 +3062,7 @@ mod tests {
         };
         body.matches("collect_retained_child(").count() == 1
             && body.matches("require_fixture_disposition()").count() == 1
-            && body.matches("require_abandoned_root_drain()").count() == 1
+            && body.matches("require_unsupported_disposition()").count() == 1
             && body.matches("disposition.is_ok()").count() == 1
             && !body.contains(".output()")
             && !body.contains("wait_with_output")
@@ -3015,7 +3076,7 @@ mod tests {
         for target in [
             "collect_retained_child(",
             "require_fixture_disposition()",
-            "require_abandoned_root_drain()",
+            "require_unsupported_disposition()",
             "disposition.is_ok()",
         ] {
             let start = source.find("\n    fn retained_case_child(").unwrap();
