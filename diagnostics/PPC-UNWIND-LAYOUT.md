@@ -31,3 +31,8 @@ marks, probes retained sockets before disposal and EOF afterwards. This is NOT
 KernelPidfdControl, its ABI/parser, or proof of received PIDFD resource custody.
 The original eight model functions remain byte-identical; their failed Rust 1.65 optimization-3
 observations remain preserved. No actual receiver or original failure is fixed.
+
+The tenth control repeats that same safe resource/phase schedule across one
+synchronous `#[inline(never)]` unit-catch helper. It compares call-boundary shape
+only; no hook, work, panic policy, capture, receiver or native guarantee changes.
+It cannot establish a general workaround or substitute for actual qualification.
