@@ -38,13 +38,13 @@ jobs:
       - name: Check out the full exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2bf9111e3f16c88d6b9df56528039f8f30505bad
+          ref: cbfba53fef4b3c373ddbcd71cc5c156c577f0523
           path: candidate
           persist-credentials: false
       - name: Bind source, toolchain and resolved build inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 2bf9111e3f16c88d6b9df56528039f8f30505bad
+          test "$(git rev-parse HEAD)" = cbfba53fef4b3c373ddbcd71cc5c156c577f0523
           git diff --exit-code
           test ! -e "$CARGO_TARGET_DIR"
           mkdir -m 700 "$EVIDENCE"
@@ -79,7 +79,7 @@ jobs:
           set -e
           printf '%s\n' "${statuses[*]}" > "$EVIDENCE/module-exits.txt"
           test "${statuses[*]}" = '0 0 0 0'
-          grep -F 'test result: ok. 37 passed; 0 failed; 5 ignored;' "$EVIDENCE/module.log"
+          grep -F 'test result: ok. 56 passed; 0 failed; 13 ignored;' "$EVIDENCE/module.log"
           sed -n 's/.*RUSTIX_PIDFD_KERNEL \(.*\)/\1/p' "$EVIDENCE/module.log" | sort > "$EVIDENCE/kernel-outcomes.txt"
           printf '%s\n' \
             'actual_kernel_packet_is_owned_and_cloexec PASS' \
@@ -98,6 +98,7 @@ jobs:
             'actual_retained_four_right_descriptor_zero_is_owned_and_cloexec PASS' | sort > "$EVIDENCE/expected-kernel-outcomes.txt"
           cmp "$EVIDENCE/kernel-outcomes.txt" "$EVIDENCE/expected-kernel-outcomes.txt"
       - name: Preserve the actual selected executable and source bytes
+        if: always()
         run: |
           set -euo pipefail
           sed -n 's/^RUSTIX_SELECTED_TEST_EXE //p' "$EVIDENCE/module.log" > "$EVIDENCE/selected-executable.txt"
@@ -129,8 +130,8 @@ jobs:
           sed -n '/: test$/p' "$EVIDENCE/compiled-ignored-list.txt" | LC_ALL=C sort > "$EVIDENCE/compiled-ignored-cases.txt"
           cp "$GITHUB_WORKSPACE/qualification/expected-pidfd-cases.txt" "$EVIDENCE/expected-pidfd-cases.txt"
           cp "$GITHUB_WORKSPACE/qualification/expected-pidfd-ignored-cases.txt" "$EVIDENCE/expected-pidfd-ignored-cases.txt"
-          test "$(wc -l < "$EVIDENCE/compiled-cases.txt")" -eq 42
-          test "$(wc -l < "$EVIDENCE/compiled-ignored-cases.txt")" -eq 5
+          test "$(wc -l < "$EVIDENCE/compiled-cases.txt")" -eq 69
+          test "$(wc -l < "$EVIDENCE/compiled-ignored-cases.txt")" -eq 13
           cmp "$EVIDENCE/compiled-cases.txt" "$EVIDENCE/expected-pidfd-cases.txt"
           cmp "$EVIDENCE/compiled-ignored-cases.txt" "$EVIDENCE/expected-pidfd-ignored-cases.txt"
           cp src/net/send_recv/pidfd.rs "$EVIDENCE/component-pidfd.rs"
