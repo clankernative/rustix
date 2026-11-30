@@ -2601,6 +2601,11 @@ mod tests {
             // separate disposition requires actual closure and original cap.
             if code == UNSUPPORTED_FIXTURE_EXIT {
                 output.require_unsupported_disposition().unwrap();
+            } else {
+                assert_eq!(
+                    output.require_unsupported_disposition(),
+                    Err(ChildHarnessFailure::ChildStatus)
+                );
             }
             assert_eq!(
                 output.require_fixture_disposition(),
