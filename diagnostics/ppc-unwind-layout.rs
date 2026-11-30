@@ -1,6 +1,7 @@
 //! Independent std-only compiler diagnostic, NOT receiver qualification.
-//! This owns no FD, packet, native owner, role or credential. ErrorShape only
-//! mirrors the public enum's storage shape; it is NOT rustix::RecvPidfdError.
+//! The original eight controls own no FD; the ninth owns ordinary std sockets.
+//! None receives a packet or constructs a native owner, role or credential.
+//! ErrorShape models storage only, NOT rustix::RecvPidfdError or its actual ABI.
 use std::fmt::Debug;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
