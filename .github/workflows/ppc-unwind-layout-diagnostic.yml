@@ -35,7 +35,9 @@ jobs:
           powerpc-linux-gnu-gcc --version > /tmp/ppc-std-diagnostic/gcc.txt
           qemu-ppc --version > /tmp/ppc-std-diagnostic/qemu.txt
           compiler="$(rustup which --toolchain "$TOOLCHAIN" rustc)"
-          sha256sum "$(realpath "$compiler")" "$(realpath /usr/bin/qemu-ppc)" "$(realpath "$(command -v powerpc-linux-gnu-gcc)")" "$(realpath "$(powerpc-linux-gnu-gcc -print-prog-name=cc1)")" > /tmp/ppc-std-diagnostic/tool-executable-sha256.txt
+          sha256sum "$(realpath "$compiler")" "$(realpath /usr/bin/qemu-ppc)" "$(realpath "$(command -v powerpc-linux-gnu-gcc)")" "$(realpath "$(powerpc-linux-gnu-gcc -print-prog-name=cc1)")" "$(realpath "$(command -v powerpc-linux-gnu-ld)")" "$(realpath "$(command -v powerpc-linux-gnu-as)")" > /tmp/ppc-std-diagnostic/tool-executable-sha256.txt
+          standard="$(rustc +"$TOOLCHAIN" --print sysroot)"
+          find "$standard/lib/rustlib/powerpc-unknown-linux-gnu/lib" -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/ppc-std-diagnostic/target-stdlib-sha256.txt
           find /usr/powerpc-linux-gnu/lib -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/ppc-std-diagnostic/sysroot-sha256.txt
           rustc +"$TOOLCHAIN" --edition=2021 --test diagnostics/ppc-unwind-layout.rs \
             --target=powerpc-unknown-linux-gnu -C linker=powerpc-linux-gnu-gcc \
@@ -73,7 +75,7 @@ jobs:
               frame={'child':None,'label':label,'start':time.monotonic(),'launch_attempted':False,'launch_unknown':False,'failure':None,'termination_requested':False}
               frames.append(frame);files=[];paths=[root/'private'/(label+'.stdout'),root/'private'/(label+'.stderr')]
               try:
-                  files=[paths[0].open('xb'),paths[1].open('xb')]
+                  files.append(paths[0].open('xb'));files.append(paths[1].open('xb'))
                   frame['launch_attempted']=True
                   frame['child']=subprocess.Popen(runner+arguments,env=environment,stdin=subprocess.DEVNULL,stdout=files[0],stderr=files[1],preexec_fn=limits)
                   frame['child'].wait(timeout=max(0,18-(time.monotonic()-frame['start'])))
