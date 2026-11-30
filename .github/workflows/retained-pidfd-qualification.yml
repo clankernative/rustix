@@ -38,13 +38,13 @@ jobs:
       - name: Check out the full exact reviewed candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b9fe2073338449fb62a3d3077d81a082d3a18f01
+          ref: bbce1da08ccacf89b85fb2d31ec327cfba74e2a1
           path: candidate
           persist-credentials: false
       - name: Bind source, toolchain and resolved build inputs
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = b9fe2073338449fb62a3d3077d81a082d3a18f01
+          test "$(git rev-parse HEAD)" = bbce1da08ccacf89b85fb2d31ec327cfba74e2a1
           git diff --exit-code
           test ! -e "$CARGO_TARGET_DIR"
           mkdir -m 700 "$EVIDENCE"
@@ -158,6 +158,121 @@ jobs:
             test "${statuses[*]}" = '0 0 0'
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done
+      - name: Reject actual cut3 Err and prove the assertion is the specific oracle
+        run: |
+          set -euo pipefail
+          umask 077
+          oracle=/tmp/day2-rustix-cut3-oracles
+          mkdir -m 700 "$oracle"
+          git diff --exit-code
+          for variant in require_ok bypass_assert; do
+            mutant="/tmp/day2-rustix-cut3-$variant"
+            evidence="$oracle/$variant"
+            mkdir -m 700 "$mutant" "$evidence"
+            git archive HEAD | tar -x -C "$mutant"
+            cp Cargo.lock "$mutant/Cargo.lock"
+            python3 - "$mutant" "$variant" "$evidence" <<'PY_MUTANT'
+          import hashlib,json,pathlib,sys
+          root=pathlib.Path(sys.argv[1]);variant=sys.argv[2];out=pathlib.Path(sys.argv[3])
+          path=root/'src/net/send_recv/pidfd.rs';original=path.read_text();source=original
+          names=['singleton_fallible_std_unwind_is_caught_without_any_received_resources','retained_private_errors_and_unwind_keep_the_actual_control_until_drop','retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop']
+          for name in names:
+              start=source.index('\n    fn '+name+'() {');end=source.find('\n    #[test]',start+1);assert end>start
+              body=source[start:end];marker='if cut == 3 {';at=body.index(marker)
+              prefix=body[:at];indent=prefix.rsplit('\n',1)[-1];assert indent.strip()==''
+              producer='let result = checked;' if name==names[0] else 'let result = attempt.validate_received_data('
+              assert body.index(producer)<at
+              assert body.count('assert_eq!(result, Ok(()));')==1
+              # Same actual value producer already ran (baseline DATA or validation).
+              shadow='let result = if cut == 3 { Err::<(), RecvPidfdError>(RecvPidfdError::SocketProfile) } else { result };\n'+indent
+              body=body[:at]+shadow+body[at:]
+              if variant=='bypass_assert':
+                  body=body.replace('assert_eq!(result, Ok(()));','',1)
+              source=source[:start]+body+source[end:]
+          def masked(text):
+              for name in names:
+                  start=text.index('\n    fn '+name+'() {');end=text.find('\n    #[test]',start+1);assert end>start
+                  text=text[:start]+'\nSELECTED_'+name+'\n'+text[end:]
+              return text
+          assert masked(original)==masked(source)
+          path.write_text(source)
+          (out/'mutant-source.rs').write_text(source)
+          (out/'mutation.json').write_text(json.dumps({'variant':variant,'original_source_sha256':hashlib.sha256(original.encode()).hexdigest(),'mutant_source_sha256':hashlib.sha256(source.encode()).hexdigest(),'only_three_test_functions_changed':True,'actual_value_producer_precedes_fault':True,'cases':names},indent=2)+'\n')
+          PY_MUTANT
+            git diff --no-index -- src/net/send_recv/pidfd.rs "$mutant/src/net/send_recv/pidfd.rs" > "$evidence/candidate-to-mutant.patch" || test "$?" -eq 1
+            (cd "$mutant" && find . -type f -not -name Cargo.lock -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$evidence/tracked-source.txt"
+            cp "$mutant/Cargo.lock" "$evidence/Cargo.lock"
+            (
+              cd "$mutant"
+              export CARGO_TARGET_DIR="/tmp/day2-rustix-cut3-target-$variant"
+              cargo +1.100.0 metadata --locked --no-deps --format-version 1 --features '${{ matrix.features }}' > "$evidence/cargo-metadata.json"
+              package_id="$(jq -r --arg manifest "$PWD/Cargo.toml" '.packages[] | select(.manifest_path == $manifest) | .id' "$evidence/cargo-metadata.json")"
+              test -n "$package_id"
+              for case in \
+                singleton_fallible_std_unwind_is_caught_without_any_received_resources \
+                retained_private_errors_and_unwind_keep_the_actual_control_until_drop \
+                retained_four_right_errors_and_unwind_keep_every_control_resource_until_drop; do
+                name="net::send_recv::pidfd::tests::$case"
+                log="$evidence/$case.log"
+                set +e
+                cargo +1.100.0 test --locked --lib --package rustix@1.1.5 --message-format=json-render-diagnostics --features '${{ matrix.features }}' "$name" -- --exact --nocapture --test-threads=1 2>&1 | jq -Rr --arg package "$package_id" '
+                  (fromjson? // .) | if type == "object" then
+                    if .reason == "build-script-executed" and .package_id == $package then
+                      .cfgs[] | select(. == "linux_raw" or . == "libc") | "RUSTIX_SELECTED_BACKEND " + .
+                    elif .reason == "compiler-artifact" and .package_id == $package and .profile.test == true and .target.name == "rustix" and .target.kind == ["lib"] and (.executable | type) == "string" then
+                      "RUSTIX_SELECTED_TEST_EXE " + .executable
+                    elif .reason == "compiler-message" then .message.rendered // empty
+                    else empty end
+                  else . end' | sed -E '/--client_env=|[A-Za-z_][A-Za-z0-9_]*=|process didn.t exit successfully/d' | tee "$log"
+                statuses=("${PIPESTATUS[@]}")
+                set -e
+                printf '%s\n' "${statuses[*]}" > "$log.exits"
+                python3 - "$log" "$CARGO_TARGET_DIR" "$evidence" <<'PY_CAPTURE'
+          import hashlib,pathlib,re,stat,sys
+          log,target,directory=map(pathlib.Path,sys.argv[1:]);text=log.read_text()
+          paths=set(re.findall(r'^RUSTIX_SELECTED_TEST_EXE (.+)$',text,re.M));assert len(paths)==1
+          path=pathlib.Path(paths.pop());assert path.is_absolute() and path.resolve(strict=True)==path
+          root=target.resolve(strict=True);path.relative_to(root);metadata=path.lstat()
+          assert stat.S_ISREG(metadata.st_mode) and metadata.st_size<=134217728
+          raw=path.read_bytes();assert len(raw)==metadata.st_size and raw[:4]==b'\x7fELF'
+          saved=directory/'selected-unit-executable';digest=hashlib.sha256(raw).hexdigest()
+          if saved.exists():
+              assert saved.read_bytes()==raw
+          else:
+              with saved.open('xb') as output:output.write(raw)
+              saved.chmod(0o600)
+              (directory/'selected-executable-sha256.txt').write_text(digest+'  selected-unit-executable\n')
+          PY_CAPTURE
+                python3 - "$variant" "$name" "$log" "${statuses[*]}" <<'PY_RESULT'
+          import json,pathlib,re,sys
+          variant,name,path,status=sys.argv[1:];path=pathlib.Path(path);text=path.read_text()
+          if variant=='require_ok':
+              assert status=='101 0 0 0'
+              assert len(re.findall(r'^test '+re.escape(name)+r' \.\.\. FAILED$',text,re.M))==1
+              assert len(re.findall(r'^test result: FAILED\. 0 passed; 1 failed; 0 ignored;',text,re.M))==1
+              # A timeout, crash, unsupported or unresolved child cannot qualify rejection.
+              assert 'failure Some(ChildStatus), exit Some(101), signal None, reaped true, eof (true, true), termination requested false, termination failed false' in text
+          else:
+              assert status=='0 0 0 0'
+              assert len(re.findall(r'^test '+re.escape(name)+r' \.\.\. ok$',text,re.M))==1
+              assert len(re.findall(r'^test result: ok\. 1 passed; 0 failed; 0 ignored;',text,re.M))==1
+          path.with_suffix('.outcome.json').write_text(json.dumps({'case':name,'variant':variant,'actual_pipeline_exits':status,'exact_expected_outcome':True},indent=2)+'\n')
+          PY_RESULT
+              done
+              sed -n 's/^RUSTIX_SELECTED_TEST_EXE //p' "$evidence"/*.log | LC_ALL=C sort -u > "$evidence/selected-executable-path.txt"
+              test "$(wc -l < "$evidence/selected-executable-path.txt")" -eq 1
+              executable="$(cat "$evidence/selected-executable-path.txt")"
+              test -f "$executable"
+              test ! -L "$executable"
+              test "$(wc -c < "$executable")" -le 134217728
+              cmp "$executable" "$evidence/selected-unit-executable"
+              sed -n '/^RUSTIX_SELECTED_BACKEND /p' "$evidence"/*.log | LC_ALL=C sort -u > "$evidence/backend.txt"
+              printf 'RUSTIX_SELECTED_BACKEND %s\n' '${{ matrix.backend }}' > "$evidence/expected-backend.txt"
+              cmp "$evidence/backend.txt" "$evidence/expected-backend.txt"
+            )
+          done
+          # Mutant work never changes the genuine positive candidate.
+          git diff --exit-code
       - name: Bind the actual selected backend
         if: always()
         run: |
@@ -186,5 +301,31 @@ jobs:
         with:
           name: pidfd-rights-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: /tmp/day2-rustix-pidfd-evidence
+          if-no-files-found: error
+          retention-days: 14
+      - name: Bound separate paired oracle evidence
+        id: oracle_bounded
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_BOUNDS'
+          import pathlib,stat
+          root=pathlib.Path('/tmp/day2-rustix-cut3-oracles');assert root.is_dir() and not root.is_symlink()
+          files=0;total=0
+          for directory in root.iterdir():
+              assert directory.name in ['require_ok','bypass_assert'] and directory.is_dir() and not directory.is_symlink()
+              for path in directory.iterdir():
+                  metadata=path.lstat();assert stat.S_ISREG(metadata.st_mode)
+                  limit=134217728 if path.name=='selected-unit-executable' else 2097152
+                  assert metadata.st_size<=limit;files+=1;total+=metadata.st_size
+          assert files<=64 and total<=268435456
+          PY_BOUNDS
+          printf 'safe=true\n' >> "$GITHUB_OUTPUT"
+      - name: Retain the separate paired cut3 oracle evidence
+        if: ${{ always() && steps.oracle_bounded.outputs.safe == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pidfd-cut3-oracles-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /tmp/day2-rustix-cut3-oracles
           if-no-files-found: error
           retention-days: 14
