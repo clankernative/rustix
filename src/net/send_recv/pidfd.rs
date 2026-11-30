@@ -1692,6 +1692,7 @@ mod tests {
     enum ChildHarnessFailure {
         InvalidWindow,
         Ledger,
+        Spent,
         Spawn,
         MissingPipe,
         PipeProfile,
@@ -1815,6 +1816,7 @@ mod tests {
 
     struct CollectedRetainedChild {
         lifecycle: Option<std::sync::Arc<DiagnosticChildLifecycle>>,
+        spawn_attempted: bool,
         stdout: Option<std::fs::File>,
         stderr: Option<std::fs::File>,
         stdout_done: bool,
@@ -1953,32 +1955,46 @@ mod tests {
         window: std::time::Duration,
         stop: std::time::Duration,
     ) -> Result<(), ChildHarnessFailure> {
-        let slot = reserve_diagnostic_child(start, window)?;
-        owned.lifecycle = Some(std::sync::Arc::clone(&slot));
-        if start.elapsed() >= stop {
-            return Err(ChildHarnessFailure::InvalidWindow);
+        let requested = (|| {
+            if std::mem::replace(&mut owned.spawn_attempted, true)
+                || owned.lifecycle.is_some()
+                || owned.child_id.is_some()
+                || owned.failure.is_some()
+            {
+                return Err(ChildHarnessFailure::Spent);
+            }
+
+            let slot = reserve_diagnostic_child(start, window)?;
+            owned.lifecycle = Some(std::sync::Arc::clone(&slot));
+            if start.elapsed() >= stop {
+                return Err(ChildHarnessFailure::InvalidWindow);
+            }
+            // The SAME actual Child is born directly in the reserved root.
+            let mut child = slot
+                .child
+                .try_lock()
+                .map_err(|_| ChildHarnessFailure::Ledger)?;
+            *child = Some(command.spawn().map_err(|_| ChildHarnessFailure::Spawn)?);
+            let child = child.as_mut().unwrap();
+            owned.child_id = Some(child.id());
+            if owned.stdout.is_none() {
+                owned.stdout = child
+                    .stdout
+                    .take()
+                    .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
+            }
+            if owned.stderr.is_none() {
+                owned.stderr = child
+                    .stderr
+                    .take()
+                    .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
+            }
+            Ok(())
+        })();
+        if let Err(error) = requested {
+            owned.fail(error);
         }
-        // The SAME actual Child is born directly in the reserved root.
-        let mut child = slot
-            .child
-            .try_lock()
-            .map_err(|_| ChildHarnessFailure::Ledger)?;
-        *child = Some(command.spawn().map_err(|_| ChildHarnessFailure::Spawn)?);
-        let child = child.as_mut().unwrap();
-        owned.child_id = Some(child.id());
-        if owned.stdout.is_none() {
-            owned.stdout = child
-                .stdout
-                .take()
-                .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
-        }
-        if owned.stderr.is_none() {
-            owned.stderr = child
-                .stderr
-                .take()
-                .map(|pipe| std::fs::File::from(std::os::unix::io::OwnedFd::from(pipe)));
-        }
-        Ok(())
+        requested
     }
 
     fn collect_retained_child(
@@ -1993,6 +2009,7 @@ mod tests {
         let stop = window.saturating_sub(grace);
         let mut owned = CollectedRetainedChild {
             lifecycle: None,
+            spawn_attempted: false,
             stdout: None,
             stderr: None,
             stdout_done: false,
@@ -2256,6 +2273,18 @@ mod tests {
             assert!(diagnostic_root_contains(&slot));
             let original_start = slot.start;
             let original_window = slot.window;
+            let first_child = owned.child_id;
+            let mut replacement = diagnostic_child_command(DIAGNOSTIC_PARK_CHILD);
+            assert_eq!(
+                spawn_in_diagnostic_root(&mut owned, &mut replacement, start, window, window),
+                Err(ChildHarnessFailure::Spent)
+            );
+            assert_eq!(owned.failure, Some(ChildHarnessFailure::Spent));
+            assert_eq!(owned.child_id, first_child);
+            assert!(std::sync::Arc::ptr_eq(
+                owned.lifecycle.as_ref().unwrap(),
+                &slot
+            ));
             if unwind {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let _owned = owned;
