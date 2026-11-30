@@ -2876,11 +2876,15 @@ mod tests {
         if !retained_case_child(CASE, false) {
             return;
         }
-        // Match the retained fixture's Result<(), RecvPidfdError> return,
+        // Match the retained fixture's actual Result<(), RecvPidfdError>,
         // AssertUnwindSafe mutable capture, full schedule and six u8 unwinds.
         // Unlike that fixture, this owns no descriptor, decoder or attempt.
         // This diagnostic baseline cannot qualify resource retention or turn
         // the original failing fixture into a pass.
+        // The catch callback returns unit and publishes its actual Result only
+        // at the old normal-return tail. This changes the HARNESS return shape,
+        // not the call, schedule, error or panic under test. The independent
+        // non-unit PowerPC diagnostic remains preserved outside this fixture.
         let mut visits = 0_u8;
         let mut unwinds = 0_u8;
         for iteration in 0..2 {
@@ -2893,6 +2897,7 @@ mod tests {
                         2 => Err(RecvPidfdError::DescriptorNotCloexec),
                         _ => Ok(()),
                     };
+                    let mut returned = None;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         visits += 1;
                         retained_test_progress(iteration, profile, cut, 0);
@@ -2901,14 +2906,22 @@ mod tests {
                         if cut == 3 {
                             std::panic::panic_any(73_u8);
                         }
-                        result
+                        returned = Some(result);
                     }));
                     retained_test_progress(iteration, profile, cut, 2);
                     if cut == 3 {
                         assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        assert!(
+                            returned.is_none(),
+                            "unwind must not publish a normal result"
+                        );
                         unwinds += 1;
                     } else {
-                        assert_eq!(result.unwrap(), checked);
+                        result.unwrap();
+                        assert_eq!(
+                            returned.expect("normal return must publish its actual result"),
+                            checked
+                        );
                     }
                     retained_test_progress(iteration, profile, cut, 3);
                 }
@@ -3108,6 +3121,10 @@ mod tests {
         if !retained_case_child(CASE, false) {
             return;
         }
+        // Keep the actual validation and every resource/probe at the same
+        // point. Only this catch callback's HARNESS return becomes unit; the
+        // actual Result is installed at its old normal-return tail. A panic
+        // must leave that slot empty, never publish or recompute a result.
         for iteration in 0..2 {
             for profile in [
                 PidfdReceiveProfile::NoRights,
@@ -3156,6 +3173,7 @@ mod tests {
                         peers.push(peer);
                         owned_record(&mut attempt.control, SCM_RIGHTS, extra);
                     }
+                    let mut returned = None;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let flags = if cut == 0 {
                             ReturnFlags::TRUNC
@@ -3168,13 +3186,20 @@ mod tests {
                         if cut == 3 {
                             std::panic::panic_any(73_u8);
                         }
-                        result
+                        returned = Some(result);
                     }));
                     retained_test_progress(iteration as u8, profile_index, cut as u8, 2);
                     if cut == 3 {
                         assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        assert!(
+                            returned.is_none(),
+                            "unwind must not publish a normal result"
+                        );
                     } else {
-                        let error = result.unwrap().unwrap_err();
+                        result.unwrap();
+                        let error = returned
+                            .expect("normal return must publish its actual validation result")
+                            .unwrap_err();
                         assert_eq!(
                             error,
                             match cut {
