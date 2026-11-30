@@ -1,0 +1,107 @@
+name: PPC std unwind isolation (not receiver qualification)
+"on":
+  push:
+    branches: [codex/ppc-unwind-layout-diagnostic-20261129]
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.65.0", "1.100.0"]
+        opt: [0, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the exact independent std-only diagnostic
+        env:
+          TOOLCHAIN: ${{ matrix.rust }}
+          OPT_LEVEL: ${{ matrix.opt }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-powerpc-linux-gnu qemu-user
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --target powerpc-unknown-linux-gnu
+          mkdir -m 700 /tmp/ppc-std-diagnostic
+          git rev-parse HEAD 'HEAD^{tree}' > /tmp/ppc-std-diagnostic/source.txt
+          cp diagnostics/ppc-unwind-layout.rs /tmp/ppc-std-diagnostic/source.rs
+          sha256sum diagnostics/ppc-unwind-layout.rs .github/workflows/ppc-unwind-layout-diagnostic.yml > /tmp/ppc-std-diagnostic/input-sha256.txt
+          rustc +"$TOOLCHAIN" --version --verbose > /tmp/ppc-std-diagnostic/rustc.txt
+          powerpc-linux-gnu-gcc --version > /tmp/ppc-std-diagnostic/gcc.txt
+          qemu-ppc --version > /tmp/ppc-std-diagnostic/qemu.txt
+          find /usr/powerpc-linux-gnu/lib -type f -print0 | sort -z | xargs -0 sha256sum > /tmp/ppc-std-diagnostic/sysroot-sha256.txt
+          rustc +"$TOOLCHAIN" --edition=2021 --test diagnostics/ppc-unwind-layout.rs \
+            --target=powerpc-unknown-linux-gnu -C linker=powerpc-linux-gnu-gcc \
+            -C opt-level="$OPT_LEVEL" -o /tmp/ppc-std-diagnostic/selected-test-executable
+      - name: Execute each independent case once and preserve closed observations
+        env:
+          TOOLCHAIN: ${{ matrix.rust }}
+          OPT_LEVEL: ${{ matrix.opt }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, itertools, json, os, pathlib, re, resource, subprocess, time
+          root=pathlib.Path('/tmp/ppc-std-diagnostic')
+          private=root/'private';private.mkdir(mode=0o700)
+          executable=root/'selected-test-executable';data=executable.read_bytes()
+          assert data[:6]==b'\x7fELF\x01\x02' and int.from_bytes(data[18:20],'big')==20
+          cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return']
+          environment={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
+          runner=['/usr/bin/qemu-ppc','-L','/usr/powerpc-linux-gnu',str(executable)]
+          listing=subprocess.run(runner+['--list'],env=environment,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20,check=True)
+          assert listing.stderr==b'' and sorted(re.findall(r'^([a-z_0-9]+): test$',listing.stdout.decode(),re.M))==cases
+          (root/'compiled-list.txt').write_bytes(listing.stdout)
+          expected=list(itertools.product(range(2),range(3),range(4),range(4)))
+          records=[];children=[]
+          def limit():
+              resource.setrlimit(resource.RLIMIT_FSIZE,(2097152,2097152))
+              resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+          for case in cases:
+              started=time.monotonic();child=None;requested=False;expired=False
+              with (private/(case+'.stdout')).open('xb') as stdout,(private/(case+'.stderr')).open('xb') as stderr:
+                  child=subprocess.Popen(runner+['--exact',case,'--nocapture','--test-threads=1'],env=environment,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,preexec_fn=limit)
+                  children.append(child)
+                  try: child.wait(timeout=max(0,18-(time.monotonic()-started)))
+                  except subprocess.TimeoutExpired:
+                      expired=True
+                      if child.poll() is None and time.monotonic()-started<20:
+                          child.kill();requested=True
+                      try:child.wait(timeout=max(0,20-(time.monotonic()-started)))
+                      except subprocess.TimeoutExpired:pass
+              status=child.returncode;elapsed=time.monotonic()-started
+              paths=[private/(case+'.stdout'),private/(case+'.stderr')]
+              sizes=[p.stat().st_size for p in paths];bounded=all(n<=2097152 for n in sizes)
+              text=[];utf8=True
+              try:
+                  for p in paths:text.append(p.read_bytes().decode('utf-8') if bounded else '')
+              except UnicodeDecodeError:utf8=False;text=['','']
+              stdout,stderr=text
+              progress=[tuple(map(int,m)) for m in re.findall(r'^STD_UNWIND_PROGRESS ([0-9]+) ([0-9]+) ([0-9]+) ([0-9]+)$',stderr,re.M)]
+              done=re.findall(r'^STD_UNWIND_DONE ([0-9]+) ([0-9]+)$',stderr,re.M)
+              singleton=len(re.findall(r'^test '+re.escape(case)+r' \.\.\. ok$',stdout,re.M))==1 and len(re.findall(r'^test result: ok\. 1 passed; 0 failed; 0 ignored;',stdout,re.M))==1
+              passed=status==0 and elapsed<20 and not requested and not expired and bounded and utf8 and singleton and done==[('24','6')] and progress==expected
+              record={'case':case,'returncode':status,'exit':status if status is not None and status>=0 else None,'signal':-status if status is not None and status<0 else None,'termination_requested':requested,'expired':expired,'same_child_reaped':status is not None,'elapsed_ms':round(elapsed*1000),'stdout_bytes':sizes[0],'stderr_bytes':sizes[1],'bounded':bounded,'utf8':utf8,'exact_singleton':singleton,'exact_progress_order':progress==expected,'progress_count':len(progress),'expected_caught_unwinds':6,'actual_done_counters':done,'layout_model':re.findall(r'^STD_LAYOUT ([0-9]+) ([0-9]+)$',stderr,re.M),'case_pass':passed,'stdio':'private regular files, not pipes; no pipe EOF claim'}
+              records.append(record);print(json.dumps(record),flush=True)
+              if status is None:break
+          unresolved=sum(child.returncode is None for child in children)
+          result={'scope':'INDEPENDENT std-only layout diagnostic; not actual rustix Error ABI, receiver/native/MSRV qualification, cause proof or old failure clearance','toolchain':os.environ['TOOLCHAIN'],'optimization':os.environ['OPT_LEVEL'],'target':'powerpc-unknown-linux-gnu','runner':runner[:3],'child_environment_names':sorted(environment),'backtrace':'full; no panic-hook change','expected_cases':cases,'records':records,'unresolved_direct_children':unresolved,'selected_elf_sha256':hashlib.sha256(data).hexdigest(),'all_controls_pass':len(records)==8 and all(x['case_pass'] for x in records) and unresolved==0}
+          (root/'closed-records.json').write_text(json.dumps(result,indent=2)+'\n')
+          os.chmod(executable,0o600)
+          assert result['all_controls_pass'],'independent std control failed; original receiver obligations unchanged'
+          PY
+      - name: Retain exact source, compiler/runner/sysroot and selected ELF
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ppc-std-${{ matrix.rust }}-opt${{ matrix.opt }}-${{ github.run_id }}
+          path: |
+            /tmp/ppc-std-diagnostic/*.txt
+            /tmp/ppc-std-diagnostic/*.json
+            /tmp/ppc-std-diagnostic/source.rs
+            /tmp/ppc-std-diagnostic/selected-test-executable
+          if-no-files-found: error
+          retention-days: 14
