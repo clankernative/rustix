@@ -2935,46 +2935,95 @@ mod tests {
         }
     }
 
-    fn retained_case_child(case: &str, kernel: bool) -> bool {
+    fn retained_case_child(case: &'static str, kernel: bool) -> bool {
         const MARKER: &str = "RUSTIX_RETAINED_RECEIVE_CASE";
         if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(case)) {
             return true;
         }
-        // Create descriptors only in the post-exec singleton child, so another
-        // parallel test's process spawn cannot inherit a probe before exec.
-        let output = reexec_test_command()
-            .unwrap()
+        // Descriptors are still created only after the exact singleton exec.
+        // Only the diagnostic transport changes; the original case is intact.
+        let mut command = reexec_test_command().unwrap();
+        command
             .env(MARKER, case)
             .args(["--exact", case, "--nocapture", "--test-threads=1"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
+            .stdin(std::process::Stdio::null());
+        let mut output = collect_retained_child(command, case, std::time::Duration::from_secs(120));
         let label = case.rsplit("::").next().unwrap();
-        if kernel && output.status.code() == Some(UNSUPPORTED_FIXTURE_EXIT) {
-            kernel_outcome(label, "UNSUPPORTED SO_PASSPIDFD NOPROTOOPT");
-        } else {
-            assert!(
-                output.status.success(),
-                "isolated pidfd singleton failed: exit {:?}, signal {:?}, closed metadata {:?}, last progress {:?}",
-                output.status.code(),
-                std::os::unix::process::ExitStatusExt::signal(&output.status),
-                retained_child_failure(&output.stderr),
-                retained_child_progress(&output.stderr),
-            );
-            let stdout = std::str::from_utf8(&output.stdout).unwrap();
-            assert_eq!(
-                stdout
-                    .lines()
-                    .filter(|line| *line == format!("test {case} ... ok"))
-                    .count(),
-                1
-            );
-            assert!(stdout.contains("1 passed; 0 failed; 0 ignored"));
-            if kernel {
-                kernel_outcome(label, "PASS");
+        let unsupported = kernel
+            && output.status.as_ref().and_then(|status| status.code())
+                == Some(UNSUPPORTED_FIXTURE_EXIT);
+        let disposition = if unsupported {
+            // Unsupported remains nonqualification, but never excuses an
+            // unresolved child, failed collection, missing EOF or abandoned
+            // root. It does not use the successful singleton oracle.
+            if output.failure.is_some()
+                || output.child_unresolved_data()
+                || !output.stdout_done
+                || !output.stderr_done
+                || output.lifecycle.as_ref().map_or(true, |slot| {
+                    slot.failed.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            {
+                output.fail(ChildHarnessFailure::Ledger);
+                Err(output.failure.unwrap())
+            } else {
+                output.require_abandoned_root_drain()
             }
+        } else {
+            output.require_fixture_disposition()
+        };
+        assert!(
+            disposition.is_ok(),
+            "isolated pidfd singleton refused: failure {:?}, exit {:?}, signal {:?}, reaped {}, eof {:?}, termination requested {}, termination failed {}, bytes {:?}, elapsed {:?}, closed metadata {:?}, last progress {:?}",
+            output.failure,
+            output.status.as_ref().and_then(|status|status.code()),
+            output.status.as_ref().and_then(std::os::unix::process::ExitStatusExt::signal),
+            !output.child_unresolved_data(), (output.stdout_done, output.stderr_done),
+            output.termination_requested, output.termination_failed,
+            (output.diagnostics.stdout.consumed, output.diagnostics.stderr.consumed),
+            output.elapsed, (output.diagnostics.location, output.diagnostics.category),
+            output.diagnostics.progress_data(),
+        );
+        if unsupported {
+            kernel_outcome(label, "UNSUPPORTED SO_PASSPIDFD NOPROTOOPT");
+        } else if kernel {
+            kernel_outcome(label, "PASS");
         }
         false
+    }
+
+    fn retained_launcher_guard(source: &str) -> bool {
+        let Some((_, tail)) = source.split_once("\n    fn retained_case_child(") else {
+            return false;
+        };
+        let Some((body, _)) = tail.split_once("\n    fn retained_launcher_guard(") else {
+            return false;
+        };
+        body.matches("collect_retained_child(").count() == 1
+            && body.matches("require_fixture_disposition()").count() == 1
+            && body.matches("require_abandoned_root_drain()").count() == 1
+            && body.matches("disposition.is_ok()").count() == 1
+            && !body.contains(".output()")
+            && !body.contains("wait_with_output")
+            && body.find("disposition.is_ok()").unwrap() < body.find("kernel_outcome(").unwrap()
+    }
+
+    #[test]
+    fn actual_retained_launcher_requires_bounded_disposition_before_any_outcome() {
+        let source = include_str!("pidfd.rs");
+        assert!(retained_launcher_guard(source));
+        for target in [
+            "collect_retained_child(",
+            "require_fixture_disposition()",
+            "require_abandoned_root_drain()",
+            "disposition.is_ok()",
+        ] {
+            let start = source.find("\n    fn retained_case_child(").unwrap();
+            let mut changed = source[..start].to_owned();
+            changed.push_str(&source[start..].replacen(target, "bypassed()", 1));
+            assert_ne!(source, changed);
+            assert!(!retained_launcher_guard(&changed));
+        }
     }
 
     fn retained_probe_open(peer: &mut UnixStream) {
