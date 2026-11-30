@@ -36,3 +36,8 @@ The tenth control repeats that same safe resource/phase schedule across one
 synchronous `#[inline(never)]` unit-catch helper. It compares call-boundary shape
 only; no hook, work, panic policy, capture, receiver or native guarantee changes.
 It cannot establish a general workaround or substitute for actual qualification.
+
+The eleventh control changes only the safe control model's residence to a Box
+allocated before the same catch. The held object, call, checks, panics and socket
+probes stay the same. It compares residency only; even a pass would not qualify
+or authorize a receiver harness/production change.
