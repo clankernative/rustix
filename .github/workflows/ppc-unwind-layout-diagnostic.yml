@@ -48,18 +48,21 @@ jobs:
           root=pathlib.Path('/tmp/ppc-std-diagnostic')
           private=root/'private';private.mkdir(mode=0o700)
           executable=root/'selected-test-executable';data=executable.read_bytes()
-          assert data[:6]==b'\x7fELF\x01\x02' and int.from_bytes(data[18:20],'big')==20
+          assert len(data)<=134217728 and data[:6]==b'\x7fELF\x01\x02' and int.from_bytes(data[18:20],'big')==20
           cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return']
           environment={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
           runner=['/usr/bin/qemu-ppc','-L','/usr/powerpc-linux-gnu',str(executable)]
-          listing=subprocess.run(runner+['--list'],env=environment,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20,check=True)
-          assert listing.stderr==b'' and sorted(re.findall(r'^([a-z_0-9]+): test$',listing.stdout.decode(),re.M))==cases
-          (root/'compiled-list.txt').write_bytes(listing.stdout)
-          expected=list(itertools.product(range(2),range(3),range(4),range(4)))
-          records=[];children=[]
           def limit():
               resource.setrlimit(resource.RLIMIT_FSIZE,(2097152,2097152))
               resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+          with (private/'list.stdout').open('xb') as stdout,(private/'list.stderr').open('xb') as stderr:
+              listing=subprocess.run(runner+['--list'],env=environment,stdout=stdout,stderr=stderr,timeout=20,preexec_fn=limit,check=True)
+          assert (private/'list.stdout').stat().st_size<=2097152 and (private/'list.stderr').stat().st_size==0
+          listing=(private/'list.stdout').read_bytes()
+          assert sorted(re.findall(r'^([a-z_0-9]+): test$',listing.decode(),re.M))==cases
+          (root/'compiled-list.txt').write_bytes(listing)
+          expected=list(itertools.product(range(2),range(3),range(4),range(4)))
+          records=[];children=[]
           for case in cases:
               started=time.monotonic();child=None;requested=False;expired=False
               with (private/(case+'.stdout')).open('xb') as stdout,(private/(case+'.stderr')).open('xb') as stderr:
