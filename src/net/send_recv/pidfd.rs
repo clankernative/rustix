@@ -1110,6 +1110,34 @@ mod tests {
         InvalidUtf8,
         AfterEof,
         Incomplete,
+        Singleton,
+    }
+
+    fn singleton_summary_data(line: &str) -> bool {
+        let Some(tail) =
+            line.strip_prefix("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+        else {
+            return false;
+        };
+        let Some((filtered, time)) = tail.split_once(" filtered out; finished in ") else {
+            return false;
+        };
+        let integer = |value: &str| {
+            !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+                && (value == "0" || !value.starts_with('0'))
+                && value.parse::<u64>().is_ok()
+        };
+        let Some(time) = time.strip_suffix('s') else {
+            return false;
+        };
+        let Some((seconds, fraction)) = time.split_once('.') else {
+            return false;
+        };
+        integer(filtered)
+            && integer(seconds)
+            && fraction.len() == 2
+            && fraction.bytes().all(|b| b.is_ascii_digit())
     }
 
     struct ChildDiagnosticLine {
@@ -1163,7 +1191,7 @@ mod tests {
                         .strip_prefix("test ")
                         .and_then(|s| s.strip_suffix(" ... ok"))
                         == Some(case),
-                    summary: line.contains("1 passed; 0 failed; 0 ignored"),
+                    summary: singleton_summary_data(line),
                 }
             };
             self.bytes[..self.used].fill(0);
@@ -1187,7 +1215,8 @@ mod tests {
         consumed: u64,
         case: &'static str,
         case_lines: u32,
-        summary: bool,
+        summary_lines: u32,
+        lines: u64,
         location: Option<u32>,
         category: &'static str,
         progress: Option<[u8; 4]>,
@@ -1203,7 +1232,8 @@ mod tests {
                 consumed: 0,
                 case,
                 case_lines: 0,
-                summary: false,
+                summary_lines: 0,
+                lines: 0,
                 location: None,
                 category: "unknown",
                 progress: None,
@@ -1228,6 +1258,13 @@ mod tests {
             data: ChildLineData,
             stderr: bool,
         ) -> Result<(), ChildDiagnosticError> {
+            self.lines = self
+                .lines
+                .checked_add(1)
+                .ok_or(ChildDiagnosticError::Arithmetic)?;
+            if self.lines > CHILD_DIAGNOSTIC_LINES {
+                return Err(ChildDiagnosticError::LineLimit);
+            }
             if stderr {
                 if data.location.is_some() {
                     self.location = data.location;
@@ -1260,7 +1297,10 @@ mod tests {
                     .case_lines
                     .checked_add(u32::from(data.case_line))
                     .ok_or(ChildDiagnosticError::Arithmetic)?;
-                self.summary |= data.summary;
+                self.summary_lines = self
+                    .summary_lines
+                    .checked_add(u32::from(data.summary))
+                    .ok_or(ChildDiagnosticError::Arithmetic)?;
             }
             Ok(())
         }
@@ -1352,12 +1392,20 @@ mod tests {
             Ok(())
         }
 
-        fn complete(&mut self) -> Result<(), ChildDiagnosticError> {
+        fn streams_complete(&mut self) -> Result<(), ChildDiagnosticError> {
             if let Some(error) = self.refused {
                 return Err(error);
             }
             if !self.stdout.eof || !self.stderr.eof {
                 return self.refuse(ChildDiagnosticError::Incomplete);
+            }
+            Ok(())
+        }
+
+        fn require_singleton_data(&mut self) -> Result<(), ChildDiagnosticError> {
+            self.streams_complete()?;
+            if self.case_lines != 1 || self.summary_lines != 1 {
+                return self.refuse(ChildDiagnosticError::Singleton);
             }
             Ok(())
         }
@@ -1374,7 +1422,7 @@ mod tests {
     #[test]
     fn bounded_child_diagnostics_keep_exact_oracles_without_foreign_text() {
         let mut d = BoundedChildDiagnostics::new("fixture::case");
-        d.feed(false,b"foreign text\ntest fixture::case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n").unwrap();
+        d.feed(false,b"foreign text\ntest fixture::case ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n").unwrap();
         d.feed(
             true,
             b"private fixture description\nsrc/net/send_recv/pidfd.rs:7:2\n",
@@ -1389,9 +1437,9 @@ mod tests {
         .unwrap();
         d.eof(false).unwrap();
         d.eof(true).unwrap();
-        d.complete().unwrap();
+        d.streams_complete().unwrap();
         assert_eq!(d.case_lines, 1);
-        assert!(d.summary);
+        assert_eq!(d.summary_lines, 1);
         assert_eq!(d.location, Some(7));
         assert_eq!(d.category, "unwind_setup");
         assert_eq!(d.progress_data(), Some([0, 1, 2, 3]));
@@ -1418,7 +1466,7 @@ mod tests {
                 Err(ChildDiagnosticError::LineLimit)
             );
             assert_eq!(d.consumed, before + 10);
-            assert_eq!(d.complete(), Err(ChildDiagnosticError::LineLimit));
+            assert_eq!(d.streams_complete(), Err(ChildDiagnosticError::LineLimit));
             assert!(d
                 .stdout
                 .bytes
@@ -1444,7 +1492,7 @@ mod tests {
         d.feed(false, &[0xc3]).unwrap();
         d.feed(false, &[0xa9, b'\n']).unwrap();
         d.eof(false).unwrap();
-        assert_eq!(d.complete(), Err(ChildDiagnosticError::Incomplete));
+        assert_eq!(d.streams_complete(), Err(ChildDiagnosticError::Incomplete));
         assert_eq!(d.eof(true), Err(ChildDiagnosticError::Incomplete));
         let mut d = BoundedChildDiagnostics::new("fixture::case");
         d.feed(true, &[0xc3]).unwrap();
@@ -1489,7 +1537,7 @@ mod tests {
         }
         assert_eq!(d.consumed, CHILD_DIAGNOSTIC_BYTES);
         assert_eq!(d.feed(false, b"x"), Err(ChildDiagnosticError::ByteLimit));
-        assert_eq!(d.complete(), Err(ChildDiagnosticError::ByteLimit));
+        assert_eq!(d.streams_complete(), Err(ChildDiagnosticError::ByteLimit));
         let mut d = BoundedChildDiagnostics::new("fixture::case");
         for _ in 0..768 {
             d.feed(true, &chunk).unwrap();
@@ -1497,14 +1545,14 @@ mod tests {
         assert_eq!(d.stderr.consumed, CHILD_DIAGNOSTIC_STREAM_BYTES);
         d.eof(false).unwrap();
         d.eof(true).unwrap();
-        d.complete().unwrap();
+        d.streams_complete().unwrap();
         let mut d = BoundedChildDiagnostics::new("fixture::case");
         for _ in 0..CHILD_DIAGNOSTIC_LINES {
             d.feed(false, b"\n").unwrap();
         }
         d.eof(false).unwrap();
         d.eof(true).unwrap();
-        d.complete().unwrap();
+        d.streams_complete().unwrap();
     }
 
     #[test]
@@ -1528,21 +1576,74 @@ mod tests {
         let mut d = BoundedChildDiagnostics::new("fixture::case");
         d.feed(
             false,
-            b"test fixture::other ... ok\n1 passed; 0 failed; 0 ignored\n",
+            b"test fixture::other ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n",
         )
         .unwrap();
         d.eof(false).unwrap();
         d.eof(true).unwrap();
-        d.complete().unwrap();
+        d.streams_complete().unwrap();
         assert_eq!(d.case_lines, 0);
-        assert!(d.summary);
+        assert_eq!(d.summary_lines, 1);
         let mut d = BoundedChildDiagnostics::new("fixture::case");
         d.feed(false, b"test fixture::case ... ok").unwrap();
         d.eof(false).unwrap();
         d.eof(true).unwrap();
-        d.complete().unwrap();
+        d.streams_complete().unwrap();
         assert_eq!(d.case_lines, 1);
-        assert!(!d.summary);
+        assert_eq!(d.summary_lines, 0);
+    }
+
+    #[test]
+    fn bounded_child_diagnostics_require_one_complete_exact_summary_and_case() {
+        const SUMMARY:&str="test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s";
+        assert!(singleton_summary_data(SUMMARY));
+        for bad in [
+            SUMMARY.replacen("1 passed", "11 passed", 1),
+            format!("foreign {SUMMARY}"),
+            format!("{SUMMARY} suffix"),
+            SUMMARY.replacen("0.00s", "0.00s extra", 1),
+            SUMMARY.replacen("7 filtered", "07 filtered", 1),
+            SUMMARY.replacen("0.00s", "NaN", 1),
+        ] {
+            assert!(!singleton_summary_data(&bad));
+        }
+        for cut in 0..5 {
+            let mut d = BoundedChildDiagnostics::new("fixture::case");
+            d.feed(false, b"test fixture::case ... ok\n").unwrap();
+            let summary = if cut == 0 {
+                SUMMARY.replacen("1 passed", "11 passed", 1)
+            } else if cut == 1 {
+                format!("foreign {SUMMARY}")
+            } else if cut == 2 {
+                format!("{SUMMARY} suffix")
+            } else {
+                SUMMARY.to_owned()
+            };
+            d.feed(false, format!("{summary}\n").as_bytes()).unwrap();
+            if cut == 3 {
+                d.feed(false, format!("{SUMMARY}\n").as_bytes()).unwrap();
+            }
+            d.eof(false).unwrap();
+            d.eof(true).unwrap();
+            if cut == 4 {
+                d.require_singleton_data().unwrap();
+            } else {
+                assert_eq!(
+                    d.require_singleton_data(),
+                    Err(ChildDiagnosticError::Singleton)
+                );
+            }
+        }
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        for _ in 0..CHILD_DIAGNOSTIC_LINES / 2 {
+            d.feed(false, b"\n").unwrap();
+            d.feed(true, b"\n").unwrap();
+        }
+        assert_eq!(d.lines, CHILD_DIAGNOSTIC_LINES);
+        assert_eq!(d.feed(false, b"\n"), Err(ChildDiagnosticError::LineLimit));
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.lines = u64::MAX;
+        assert_eq!(d.feed(false, b"\n"), Err(ChildDiagnosticError::Arithmetic));
     }
 
     #[test]
