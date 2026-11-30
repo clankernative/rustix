@@ -56,8 +56,8 @@ jobs:
             baseline) ;;
             force_frame_and_tables)
               test "$OPT_LEVEL" = 3
-              grep -E '^[[:space:]]*-C force-frame-pointers=' /tmp/ppc-std-diagnostic/codegen-options.txt
-              grep -E '^[[:space:]]*-C force-unwind-tables=' /tmp/ppc-std-diagnostic/codegen-options.txt
+              grep -E '^[[:space:]]*-C[[:space:]]+force-frame-pointers=' /tmp/ppc-std-diagnostic/codegen-options.txt
+              grep -E '^[[:space:]]*-C[[:space:]]+force-unwind-tables=' /tmp/ppc-std-diagnostic/codegen-options.txt
               arguments+=(-C force-frame-pointers=yes -C force-unwind-tables=yes)
               ;;
             *) exit 1 ;;
