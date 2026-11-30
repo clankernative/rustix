@@ -1647,6 +1647,41 @@ mod tests {
     }
 
     #[test]
+    fn bounded_child_final_oracle_refuses_missing_wrong_and_duplicate_case_or_summary() {
+        const SUMMARY:&[u8]=b"test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s\n";
+        for cases in [
+            b"".as_slice(),
+            b"test fixture::wrong ... ok\n".as_slice(),
+            b"test fixture::case ... ok\ntest fixture::case ... ok\n".as_slice(),
+        ] {
+            let mut d = BoundedChildDiagnostics::new("fixture::case");
+            d.feed(false, cases).unwrap();
+            d.feed(false, SUMMARY).unwrap();
+            d.eof(false).unwrap();
+            d.eof(true).unwrap();
+            assert_eq!(d.summary_lines, 1);
+            assert_eq!(
+                d.require_singleton_data(),
+                Err(ChildDiagnosticError::Singleton)
+            );
+            assert_eq!(d.streams_complete(), Err(ChildDiagnosticError::Singleton));
+        }
+        let mut d = BoundedChildDiagnostics::new("fixture::case");
+        d.feed(false, b"test fixture::case ... ok\n").unwrap();
+        d.eof(false).unwrap();
+        d.eof(true).unwrap();
+        assert_eq!(d.case_lines, 1);
+        assert_eq!(
+            d.require_singleton_data(),
+            Err(ChildDiagnosticError::Singleton)
+        );
+        assert_eq!(
+            d.require_singleton_data(),
+            Err(ChildDiagnosticError::Singleton)
+        );
+    }
+
+    #[test]
     fn singleton_progress_is_four_closed_numbers_and_never_copies_foreign_text() {
         let first = format!("{RETAINED_PROGRESS}0 0 0 0\n");
         let last = format!("{RETAINED_PROGRESS}1 2 3 6\n");
