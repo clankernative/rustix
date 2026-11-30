@@ -2121,7 +2121,6 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        owned.elapsed = start.elapsed();
         if owned.status.is_none() || !owned.stdout_done || !owned.stderr_done {
             owned.fail(ChildHarnessFailure::Deadline);
         }
@@ -2145,6 +2144,10 @@ mod tests {
         owned.diagnostics.discard_partial_data();
         drop(owned.stdout.take());
         drop(owned.stderr.take());
+        owned.elapsed = start.elapsed();
+        if owned.elapsed >= window {
+            owned.fail(ChildHarnessFailure::Deadline);
+        }
         owned
     }
 
