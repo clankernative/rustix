@@ -3076,7 +3076,15 @@ mod tests {
                         owned.push(descriptor.into());
                         peers.push(peer);
                     }
-                    let checked: Result<(), u8> = if cut == 3 { Ok(()) } else { Err(cut) };
+                    // Match the actual inert error DATA and cut schedule;
+                    // constructing it grants no receiver or native authority.
+                    let checked: Result<(), RecvPidfdError> = match cut {
+                        0 => Err(RecvPidfdError::Truncated),
+                        1 if profile == 0 => Err(RecvPidfdError::UnexpectedAncillary),
+                        1 => Err(RecvPidfdError::RightsCountMismatch),
+                        2 => Err(RecvPidfdError::DescriptorNotCloexec),
+                        _ => Ok(()),
+                    };
                     let mut returned = None;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         visits += 1;
