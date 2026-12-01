@@ -3051,6 +3051,86 @@ mod tests {
         assert_eq!(unwinds, 6);
     }
 
+    #[test]
+    fn singleton_std_owned_resources_unwind_without_the_control_parser() {
+        const CASE: &str = "net::send_recv::pidfd::tests::singleton_std_owned_resources_unwind_without_the_control_parser";
+        if !retained_case_child(CASE, false) {
+            return;
+        }
+        // Resource-only comparison: no control buffer, receive, PIDFD, native
+        // identity or authority is constructed. The real standard-library
+        // owners remain OUTSIDE the caught callback, like the actual attempt.
+        // This does not reproduce the attempt's exact ABI/stack layout.
+        use std::os::unix::io::OwnedFd as StdOwnedFd;
+        let mut visits = 0_u8;
+        let mut unwinds = 0_u8;
+        for iteration in 0..2_u8 {
+            for profile in 0..3_u8 {
+                for cut in 0..4_u8 {
+                    let count = 1 + usize::from(profile) + usize::from(cut == 1);
+                    let mut owned = Vec::<StdOwnedFd>::new();
+                    let mut peers = Vec::new();
+                    for _ in 0..count {
+                        let (descriptor, peer) = UnixStream::pair().unwrap();
+                        peer.set_nonblocking(true).unwrap();
+                        owned.push(descriptor.into());
+                        peers.push(peer);
+                    }
+                    // Match the actual inert error DATA and cut schedule;
+                    // constructing it grants no receiver or native authority.
+                    let checked: Result<(), RecvPidfdError> = match cut {
+                        0 => Err(RecvPidfdError::Truncated),
+                        1 if profile == 0 => Err(RecvPidfdError::UnexpectedAncillary),
+                        1 => Err(RecvPidfdError::RightsCountMismatch),
+                        2 => Err(RecvPidfdError::DescriptorNotCloexec),
+                        _ => Ok(()),
+                    };
+                    let mut returned = None;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        visits += 1;
+                        retained_test_progress(iteration, profile, cut, 0);
+                        let result = checked;
+                        retained_test_progress(iteration, profile, cut, 1);
+                        if cut == 3 {
+                            assert_eq!(result, Ok(()));
+                            std::panic::panic_any(73_u8);
+                        }
+                        returned = Some(result);
+                    }));
+                    retained_test_progress(iteration, profile, cut, 2);
+                    if cut == 3 {
+                        assert_eq!(*result.unwrap_err().downcast::<u8>().unwrap(), 73);
+                        assert!(returned.is_none(), "unwind cannot publish a normal result");
+                        unwinds += 1;
+                    } else {
+                        result.unwrap();
+                        assert_eq!(returned.expect("actual normal result"), checked);
+                    }
+                    retained_test_progress(iteration, profile, cut, 3);
+                    assert_eq!(owned.len(), count);
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    // Probe twice without modelling a native refusal or
+                    // extraction API. All actual standard owners are retained.
+                    assert_eq!(owned.len(), count);
+                    for peer in &mut peers {
+                        retained_probe_open(peer);
+                    }
+                    retained_test_progress(iteration, profile, cut, 4);
+                    drop(owned);
+                    retained_test_progress(iteration, profile, cut, 5);
+                    for peer in peers {
+                        closed(peer);
+                    }
+                    retained_test_progress(iteration, profile, cut, 6);
+                }
+            }
+        }
+        assert_eq!(visits, 24);
+        assert_eq!(unwinds, 6);
+    }
+
     // Diagnostic child-only reporting comparator, never a panic converter.
     // The original default-hook fixtures and every original oracle stay intact.
     fn install_closed_child_panic_hook_comparator() {
@@ -3343,6 +3423,7 @@ mod tests {
                 false,
             ),
             (4, "singleton_fallible_unwind_with_closed_child_hook_comparator", false),
+            (4, "singleton_std_owned_resources_unwind_without_the_control_parser", false),
             (4, "retained_private_unwind_with_closed_child_hook_comparator", false),
             (4, "closed_child_hook_does_not_replace_an_unexpected_panic_payload", false),
             (4, "actual_retained_four_rights_preserve_kernel_order_and_one_shot_custody", true),
