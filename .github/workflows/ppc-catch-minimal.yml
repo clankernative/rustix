@@ -84,7 +84,7 @@ jobs:
           if 'RUSTUP_HOME' in os.environ:buildenv['RUSTUP_HOME']=os.environ['RUSTUP_HOME']
           childenv={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
           records=[];frames=[];binaries=[];build_inputs=[];parent_failure=None
-          profile={'optimization':os.environ['OPT_LEVEL'],'debug_assertions':False,'overflow_checks':False,'codegen_units':1,'panic':'unwind','debug_info':0,'lto':False,'incremental':False}
+          profile={'optimization':os.environ['OPT_LEVEL'],'debug_assertions':False,'overflow_checks':False,'codegen_units':16,'panic':'unwind','debug_info':0,'lto':False,'incremental':False}
           (root/'private').mkdir(mode=0o700)
           def limits():
               resource.setrlimit(resource.RLIMIT_FSIZE,(2097152,2097152));resource.setrlimit(resource.RLIMIT_CORE,(0,0));resource.setrlimit(resource.RLIMIT_NOFILE,(256,256))
@@ -143,7 +143,7 @@ jobs:
                   row.update({'exact_singleton':exact,'closed_text_indicators':indicators,'reference_progress_count':len(re.findall(r'^STD_UNWIND_PROGRESS ',stderr,re.M)),'pass':row['failure'] is None and row['returncode']==0 and row['same_child_reaped'] and not row['unresolved'] and not row['termination_requested'] and exact})
                   if row['unresolved']:break
           try:
-              arguments=['--edition=2021','--test','--target=powerpc-unknown-linux-gnu','-C','linker=powerpc-linux-gnu-gcc','-C','opt-level='+os.environ['OPT_LEVEL'],'-C','debug-assertions=no','-C','overflow-checks=no','-C','codegen-units=1','-C','panic=unwind','-C','debuginfo=0','-C','lto=off']
+              arguments=['--edition=2021','--test','--target=powerpc-unknown-linux-gnu','-C','linker=powerpc-linux-gnu-gcc','-C','opt-level='+os.environ['OPT_LEVEL'],'-C','debug-assertions=no','-C','overflow-checks=no','-C','codegen-units=16','-C','panic=unwind','-C','debuginfo=0','-C','lto=off']
               for label,path,listing,selected in [('reference',reference,ref_cases,['result_u8_return','unit_return']),('std',source,cases,cases)]:
                   require_no_unresolved()
                   exe=root/(label+'-tests');subprocess.run([compiler]+arguments+[str(path),'-o',str(exe)],check=True,timeout=180)
@@ -151,7 +151,7 @@ jobs:
                   require_no_unresolved()
               for variant in ['upstream','current']:
                   probe=root/(variant+'-probe');probe.mkdir(mode=0o700)
-                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[profile.release]\nopt-level='+os.environ['OPT_LEVEL']+'\ndebug=0\ndebug-assertions=false\noverflow-checks=false\ncodegen-units=1\npanic="unwind"\nlto=false\nincremental=false\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
+                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[profile.release]\nopt-level='+os.environ['OPT_LEVEL']+'\ndebug=0\ndebug-assertions=false\noverflow-checks=false\ncodegen-units=16\npanic="unwind"\nlto=false\nincremental=false\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
                   (probe/'Cargo.toml').write_text(manifest)
                   command=['cargo','+'+os.environ['TOOLCHAIN'],'test','--manifest-path',str(probe/'Cargo.toml'),'--features','rustix-source','--release','--target','powerpc-unknown-linux-gnu','--no-run','--message-format=json']
                   require_no_unresolved()

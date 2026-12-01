@@ -26,6 +26,10 @@ settings. Cargo's actual emitted test profile is checked; manifests, dependency
 locks, compiler arguments and selected ELF hashes are retained. Dependencies
 and factory implementation are intentional variant differences. Any unresolved
 test child stops every later test or compiler launch before final cleanup.
+Sixteen codegen units retain the original non-incremental release default;
+this diagnostic does not introduce a single-codegen-unit workaround. A matched
+version/build recipe does not prove the historical QEMU executable identity,
+whose hash was not retained; each new cell binds its own actual selected runner.
 
 The original receiver, retained default/hook fixtures, main CI matrix, platform
 pin and all qualification requirements are unchanged. This is diagnosis only;
