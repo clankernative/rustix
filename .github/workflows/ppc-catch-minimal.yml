@@ -80,9 +80,10 @@ jobs:
           ref_cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return','unit_return_boxed_with_outer_resources_and_phase','unit_return_noinline_with_outer_resources_and_phase','unit_return_with_outer_resources_and_phase']
           runner=pathlib.Path(os.environ['RUNNER_TOOL_CACHE'])/'qemu/bin/qemu-ppc'
           compiler=subprocess.check_output(['rustup','which','--toolchain',os.environ['TOOLCHAIN'],'rustc'],text=True).strip()
-          buildenv=dict(os.environ);buildenv.update({'CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER':'powerpc-linux-gnu-gcc','CARGO_PROFILE_RELEASE_OPT_LEVEL':os.environ['OPT_LEVEL'],'CARGO_BUILD_JOBS':'2'})
+          buildenv=dict(os.environ);buildenv.update({'CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER':'powerpc-linux-gnu-gcc','CARGO_PROFILE_RELEASE_OPT_LEVEL':os.environ['OPT_LEVEL'],'CARGO_BUILD_JOBS':'2','CARGO_HOME':str(root/'cargo-home'),'CARGO_INCREMENTAL':'0','RUSTFLAGS':'','CARGO_ENCODED_RUSTFLAGS':''})
           childenv={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
-          records=[];frames=[];binaries=[];parent_failure=None
+          records=[];frames=[];binaries=[];build_inputs=[];parent_failure=None
+          profile={'optimization':os.environ['OPT_LEVEL'],'debug_assertions':False,'overflow_checks':False,'codegen_units':1,'panic':'unwind','debug_info':0,'lto':False,'incremental':False}
           (root/'private').mkdir(mode=0o700)
           def limits():
               resource.setrlimit(resource.RLIMIT_FSIZE,(2097152,2097152));resource.setrlimit(resource.RLIMIT_CORE,(0,0));resource.setrlimit(resource.RLIMIT_NOFILE,(256,256))
@@ -96,8 +97,10 @@ jobs:
                   except BaseException:frame['unresolved']=True
               try:child.wait(timeout=max(0,20-(time.monotonic()-frame['start'])))
               except BaseException:frame['unresolved']=True
-          def child(exe,label,args):
+          def require_no_unresolved():
               if any(frame['unresolved'] or (frame['child'] is not None and frame['child'].returncode is None) for frame in frames):raise ValueError('prior_unresolved_child')
+          def child(exe,label,args):
+              require_no_unresolved()
               frame={'child':None,'launch_attempted':False,'unresolved':False,'termination_requested':False,'start':time.monotonic()};frames.append(frame)
               paths=[root/'private'/(label+'.stdout'),root/'private'/(label+'.stderr')];streams=[];failure=None;texts=[]
               try:
@@ -139,22 +142,30 @@ jobs:
                   row.update({'exact_singleton':exact,'closed_text_indicators':indicators,'reference_progress_count':len(re.findall(r'^STD_UNWIND_PROGRESS ',stderr,re.M)),'pass':row['failure'] is None and row['returncode']==0 and row['same_child_reaped'] and not row['unresolved'] and not row['termination_requested'] and exact})
                   if row['unresolved']:break
           try:
-              arguments=['--edition=2021','--test','--target=powerpc-unknown-linux-gnu','-C','linker=powerpc-linux-gnu-gcc','-C','opt-level='+os.environ['OPT_LEVEL']]
+              arguments=['--edition=2021','--test','--target=powerpc-unknown-linux-gnu','-C','linker=powerpc-linux-gnu-gcc','-C','opt-level='+os.environ['OPT_LEVEL'],'-C','debug-assertions=no','-C','overflow-checks=no','-C','codegen-units=1','-C','panic=unwind','-C','debuginfo=0','-C','lto=off']
               for label,path,listing,selected in [('reference',reference,ref_cases,['result_u8_return','unit_return']),('std',source,cases,cases)]:
+                  require_no_unresolved()
                   exe=root/(label+'-tests');subprocess.run([compiler]+arguments+[str(path),'-o',str(exe)],check=True,timeout=180)
                   run_cases(exe,label,listing,selected)
+                  require_no_unresolved()
               for variant in ['upstream','current']:
                   probe=root/(variant+'-probe');probe.mkdir(mode=0o700)
-                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
+                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[profile.release]\nopt-level='+os.environ['OPT_LEVEL']+'\ndebug=0\ndebug-assertions=false\noverflow-checks=false\ncodegen-units=1\npanic="unwind"\nlto=false\nincremental=false\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
                   (probe/'Cargo.toml').write_text(manifest)
                   command=['cargo','+'+os.environ['TOOLCHAIN'],'test','--manifest-path',str(probe/'Cargo.toml'),'--features','rustix-source','--release','--target','powerpc-unknown-linux-gnu','--no-run','--message-format=json']
+                  require_no_unresolved()
                   with (root/'private'/(variant+'-compile.json')).open('xb') as output:
                       subprocess.run(command,env=buildenv,stdout=output,check=True,timeout=240)
                   outputs=[json.loads(line) for line in (root/'private'/(variant+'-compile.json')).read_text().splitlines()]
                   executables=[pathlib.Path(r['executable']) for r in outputs if r.get('reason')=='compiler-artifact' and r.get('executable') and r.get('target',{}).get('name')=='ppc_catch_probe']
                   if len(executables)!=1:raise ValueError('selection')
+                  selected=[r for r in outputs if r.get('reason')=='compiler-artifact' and r.get('executable')==str(executables[0])][0]
+                  actual=selected['profile']
+                  if actual['opt_level']!=os.environ['OPT_LEVEL'] or actual['debug_assertions'] or actual['overflow_checks'] or not actual['test']:raise ValueError('profile')
+                  lock=(probe/'Cargo.lock').read_bytes();(root/(variant+'-Cargo.lock')).write_bytes(lock);(root/(variant+'-Cargo.toml')).write_text(manifest)
+                  build_inputs.append({'variant':variant,'manifest_sha256':hashlib.sha256(manifest.encode()).hexdigest(),'lock_sha256':hashlib.sha256(lock).hexdigest(),'artifact_profile':actual,'source_features':['rustix-source'],'dependency_features':['std','net']})
                   run_cases(executables[0],variant,cases,cases)
-                  if any(frame['unresolved'] for frame in frames):raise ValueError('unresolved')
+                  require_no_unresolved()
               # Four listings, two reference controls and fifteen minimal cases.
               passed=len(records)==21 and all(row.get('pass',False) for row in records)
           except BaseException:
@@ -163,7 +174,7 @@ jobs:
               for frame in frames:cleanup(frame)
               unresolved=sum(frame['unresolved'] or (frame['child'] is not None and frame['child'].returncode is None) for frame in frames)
               if unresolved:passed=False
-              result={'toolchain':os.environ['TOOLCHAIN'],'optimization':os.environ['OPT_LEVEL'],'upstream':'a1c13cc103454c4cc14c86e771794d85a05daf29','current':'8d2b34af3184aa8fe15590f28f6d49b2fef5369a','same_minimal_source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'qemu_sha256':hashlib.sha256(runner.read_bytes()).hexdigest(),'binaries':binaries,'records':records,'parent_failure':parent_failure,'unresolved_direct_lifecycles':unresolved,'all_diagnostic_cases_pass':passed,'qualification':False}
+              result={'toolchain':os.environ['TOOLCHAIN'],'profile':profile,'direct_compile_arguments':arguments,'build_inputs':build_inputs,'upstream':'a1c13cc103454c4cc14c86e771794d85a05daf29','current':'8d2b34af3184aa8fe15590f28f6d49b2fef5369a','same_minimal_source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'qemu_sha256':hashlib.sha256(runner.read_bytes()).hexdigest(),'binaries':binaries,'records':records,'parent_failure':parent_failure,'unresolved_direct_lifecycles':unresolved,'all_diagnostic_cases_pass':passed,'qualification':False}
               (root/'closed-records.json').write_text(json.dumps(result,indent=2)+'\n')
               for row in records:print(json.dumps(row),flush=True)
           raise SystemExit(0 if passed else 1)
@@ -177,6 +188,8 @@ jobs:
             /tmp/ppc-catch-minimal/*.txt
             /tmp/ppc-catch-minimal/closed-records.json
             /tmp/ppc-catch-minimal/*-selected-elf
+            /tmp/ppc-catch-minimal/*-Cargo.lock
+            /tmp/ppc-catch-minimal/*-Cargo.toml
             diagnostics/ppc-catch-minimal.rs
             diagnostics/ppc-catch-reference.rs
             .github/workflows/ppc-catch-minimal.yml

@@ -20,6 +20,12 @@ the distro runner. Rust 1.65 optimization 0 and 3 plus Rust 1.100 optimization 3
 separate cells. Every variant must list exactly all five tests, run each once,
 and produce the exact singleton pass. A failed test, bounded output failure,
 timeout, unresolved child or missing evidence is never counted as passing.
+The direct and Cargo probes explicitly agree on optimization, debug assertions,
+overflow checks, codegen units, panic unwinding, debug info, LTO and incremental
+settings. Cargo's actual emitted test profile is checked; manifests, dependency
+locks, compiler arguments and selected ELF hashes are retained. Dependencies
+and factory implementation are intentional variant differences. Any unresolved
+test child stops every later test or compiler launch before final cleanup.
 
 The original receiver, retained default/hook fixtures, main CI matrix, platform
 pin and all qualification requirements are unchanged. This is diagnosis only;
