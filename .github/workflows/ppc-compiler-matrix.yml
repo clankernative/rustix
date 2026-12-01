@@ -24,11 +24,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Source guard (tests and receiver unchanged from 8d2b34af)
         run: |
-          test "$(git rev-parse HEAD^)" = 8d2b34af3184aa8fe15590f28f6d49b2fef5369a
-          git diff --exit-code HEAD^ -- src tests Cargo.toml build.rs ci
+          git merge-base --is-ancestor 8d2b34af3184aa8fe15590f28f6d49b2fef5369a HEAD
+          git diff --exit-code 8d2b34af3184aa8fe15590f28f6d49b2fef5369a HEAD -- src tests Cargo.toml build.rs ci
       - name: Build patched qemu-ppc exactly as main.yml does
         run: |
           set -ex
@@ -70,27 +70,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Control (matches the failing CI cell: --release defaults).
+          # Narrowing run. Run 46702592006 covered 1.65 profiles and
+          # 1.66-1.75/1.80/1.85/1.90/stable; boundary was 1.75 fail, 1.80 pass.
           - { rust: "1.65.0", opt: "3", cgu: "16" }
-          # Same compiler, profile variations.
-          - { rust: "1.65.0", opt: "3", cgu: "1" }
-          - { rust: "1.65.0", opt: "2", cgu: "16" }
-          - { rust: "1.65.0", opt: "1", cgu: "16" }
-          - { rust: "1.65.0", opt: "0", cgu: "16" }
-          # Newer compilers at the control profile.
-          - { rust: "1.66.0", opt: "3", cgu: "16" }
-          - { rust: "1.67.0", opt: "3", cgu: "16" }
-          - { rust: "1.68.0", opt: "3", cgu: "16" }
-          - { rust: "1.69.0", opt: "3", cgu: "16" }
-          - { rust: "1.70.0", opt: "3", cgu: "16" }
-          - { rust: "1.71.0", opt: "3", cgu: "16" }
-          - { rust: "1.72.0", opt: "3", cgu: "16" }
-          - { rust: "1.73.0", opt: "3", cgu: "16" }
-          - { rust: "1.75.0", opt: "3", cgu: "16" }
-          - { rust: "1.80.0", opt: "3", cgu: "16" }
-          - { rust: "1.85.0", opt: "3", cgu: "16" }
-          - { rust: "1.90.0", opt: "3", cgu: "16" }
-          - { rust: "stable", opt: "3", cgu: "16" }
+          - { rust: "1.76.0", opt: "3", cgu: "16" }
+          - { rust: "1.77.0", opt: "3", cgu: "16" }
+          - { rust: "1.78.0", opt: "3", cgu: "16" }
+          - { rust: "1.79.0", opt: "3", cgu: "16" }
     env:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.cgu }}
@@ -99,11 +85,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Source guard (tests and receiver unchanged from 8d2b34af)
         run: |
-          test "$(git rev-parse HEAD^)" = 8d2b34af3184aa8fe15590f28f6d49b2fef5369a
-          git diff --exit-code HEAD^ -- src tests Cargo.toml build.rs ci
+          git merge-base --is-ancestor 8d2b34af3184aa8fe15590f28f6d49b2fef5369a HEAD
+          git diff --exit-code 8d2b34af3184aa8fe15590f28f6d49b2fef5369a HEAD -- src tests Cargo.toml build.rs ci
       - uses: actions/download-artifact@v4
         with:
           name: shared
