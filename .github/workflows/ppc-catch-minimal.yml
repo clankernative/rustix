@@ -151,7 +151,7 @@ jobs:
                   require_no_unresolved()
               for variant in ['upstream','current']:
                   probe=root/(variant+'-probe');probe.mkdir(mode=0o700)
-                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[profile.release]\nopt-level='+os.environ['OPT_LEVEL']+'\ndebug=0\ndebug-assertions=false\noverflow-checks=false\ncodegen-units=16\npanic="unwind"\nlto="off"\nincremental=false\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
+                  manifest='[package]\nname="ppc-catch-probe"\nversion="0.0.0"\nedition="2021"\n[workspace]\n[lib]\nname="ppc_catch_probe"\npath='+json.dumps(str(source))+'\n[features]\nrustix-source=[]\n[profile.release]\nopt-level='+os.environ['OPT_LEVEL']+'\ndebug=0\ndebug-assertions=false\noverflow-checks=false\ncodegen-units=16\npanic="unwind"\nlto="off"\nincremental=false\n[dependencies]\nrustix={path='+json.dumps(str(root/variant))+',default-features=false,features=["std","net"]}\nbitflags="=2.13.2"\nlibc="=0.2.191"\nerrno="=0.3.15"\nlinux-raw-sys="=0.12.1"\n'
                   (probe/'Cargo.toml').write_text(manifest)
                   command=['cargo','+'+os.environ['TOOLCHAIN'],'test','--manifest-path',str(probe/'Cargo.toml'),'--features','rustix-source','--release','--target','powerpc-unknown-linux-gnu','--no-run','--message-format=json']
                   require_no_unresolved()
