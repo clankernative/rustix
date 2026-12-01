@@ -5,7 +5,7 @@ inputs:
   toolchain:
     description: 'Default toolchan to install'
     required: false
-    default: 'stable'
+    default: '1.100.0'
 
 runs:
   using: node20
