@@ -1,0 +1,166 @@
+# Diagnostic only (not qualification). Runs the unchanged retained receive
+# tests from 8d2b34af on powerpc-unknown-linux-gnu under the same patched
+# qemu-ppc 9.2.0 that the main CI "powerpc-linux-1.65" cell uses, varying only
+# the compiler release and the release-profile opt-level / codegen-units.
+name: PPC retained compiler matrix (diagnostic)
+
+on:
+  push:
+    branches: [claude/ppc-compiler-matrix-20261201]
+
+permissions:
+  contents: read
+
+env:
+  QEMU_BUILD_VERSION: 9.2.0
+  TARGET: powerpc-unknown-linux-gnu
+
+jobs:
+  prep:
+    name: Build qemu-ppc and the shared 1.65 lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Source guard (tests and receiver unchanged from 8d2b34af)
+        run: |
+          test "$(git rev-parse HEAD^)" = 8d2b34af3184aa8fe15590f28f6d49b2fef5369a
+          git diff --exit-code HEAD^ -- src tests Cargo.toml build.rs ci
+      - name: Build patched qemu-ppc exactly as main.yml does
+        run: |
+          set -ex
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libglib2.0-dev
+          cd
+          curl --fail -sSL https://download.qemu.org/qemu-$QEMU_BUILD_VERSION.tar.xz | tar xJf -
+          cd qemu-$QEMU_BUILD_VERSION
+          for p in translate-errno getsockopt-timeouts s390x-stat-have-nsec aarch64-o-largefile tcgets2-tcsets2 tiocgsid more-sockopts pidfd-open select-setsize sched-attr-glibc; do
+            patch -p1 < $GITHUB_WORKSPACE/ci/$p.patch
+          done
+          ./configure --target-list=ppc-linux-user --prefix=$HOME/qemu-install --disable-tools --disable-slirp --disable-fdt --disable-capstone --disable-docs
+          ninja -C build install
+          $HOME/qemu-install/bin/qemu-ppc --version
+      - name: Resolve Cargo.lock with cargo 1.65 and the main.yml 1.65 pins
+        run: |
+          set -ex
+          rustup toolchain install 1.65 --profile minimal
+          cargo +1.65 generate-lockfile
+          for spec in half=2.2.1 flate2=1.0.35 serde=1.0.228 web-sys=0.3.104 syn=2.0.106 textwrap=0.16.1 parking_lot=0.12.4 parking_lot_core=0.9.11 lock_api=0.4.13 rayon=1.10.0 rayon-core=1.12.1 windows-sys=0.60.2 quote=1.0.41 itoa=1.0.15 serde_json=1.0.145 log=0.4.28 getrandom=0.3.4 proc-macro2=1.0.103 unicode-ident=1.0.22 ryu=1.0.20 futures=0.3.31 futures-executor=0.3.31 futures-util=0.3.31 futures-channel=0.3.31 futures-core=0.3.31 futures-io=0.3.31 futures-sink=0.3.31 futures-task=0.3.31; do
+            cargo +1.65 update --package=${spec%%=*} --precise=${spec#*=}
+          done
+          mkdir -p shared
+          cp Cargo.lock shared/Cargo.lock
+          cp $HOME/qemu-install/bin/qemu-ppc shared/qemu-ppc
+          sha256sum shared/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared
+          path: shared/
+          retention-days: 14
+
+  cell:
+    name: ${{ matrix.rust }} opt=${{ matrix.opt }} cgu=${{ matrix.cgu }}
+    needs: prep
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Control (matches the failing CI cell: --release defaults).
+          - { rust: "1.65.0", opt: "3", cgu: "16" }
+          # Same compiler, profile variations.
+          - { rust: "1.65.0", opt: "3", cgu: "1" }
+          - { rust: "1.65.0", opt: "2", cgu: "16" }
+          - { rust: "1.65.0", opt: "1", cgu: "16" }
+          - { rust: "1.65.0", opt: "0", cgu: "16" }
+          # Newer compilers at the control profile.
+          - { rust: "1.66.0", opt: "3", cgu: "16" }
+          - { rust: "1.67.0", opt: "3", cgu: "16" }
+          - { rust: "1.68.0", opt: "3", cgu: "16" }
+          - { rust: "1.69.0", opt: "3", cgu: "16" }
+          - { rust: "1.70.0", opt: "3", cgu: "16" }
+          - { rust: "1.71.0", opt: "3", cgu: "16" }
+          - { rust: "1.72.0", opt: "3", cgu: "16" }
+          - { rust: "1.73.0", opt: "3", cgu: "16" }
+          - { rust: "1.75.0", opt: "3", cgu: "16" }
+          - { rust: "1.80.0", opt: "3", cgu: "16" }
+          - { rust: "1.85.0", opt: "3", cgu: "16" }
+          - { rust: "1.90.0", opt: "3", cgu: "16" }
+          - { rust: "stable", opt: "3", cgu: "16" }
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.cgu }}
+      RUST_BACKTRACE: full
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Source guard (tests and receiver unchanged from 8d2b34af)
+        run: |
+          test "$(git rev-parse HEAD^)" = 8d2b34af3184aa8fe15590f28f6d49b2fef5369a
+          git diff --exit-code HEAD^ -- src tests Cargo.toml build.rs ci
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared
+          path: /tmp/shared
+      - name: Install toolchain, cross gcc and runner
+        run: |
+          set -ex
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --target $TARGET
+          rustup default ${{ matrix.rust }}
+          sudo apt-get update
+          sudo apt-get install -y gcc-powerpc-linux-gnu libglib2.0-dev
+          install -m 755 /tmp/shared/qemu-ppc $HOME/qemu-ppc
+          cp /tmp/shared/Cargo.lock Cargo.lock
+          echo CARGO_BUILD_TARGET=$TARGET >> $GITHUB_ENV
+          echo CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER=powerpc-linux-gnu-gcc >> $GITHUB_ENV
+          echo "CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_RUNNER=$HOME/qemu-ppc -L /usr/powerpc-linux-gnu" >> $GITHUB_ENV
+          rustc --version --verbose
+          cargo --version
+          sha256sum Cargo.lock $HOME/qemu-ppc
+      - name: Build the lib test binary (release profile with this cell's overrides)
+        run: cargo test --locked --verbose --features=all-apis --release --lib --no-run
+      - name: Run the unchanged tests (3 repetitions each) and the full lib suite
+        run: |
+          set +e
+          mkdir -p logs
+          summary=logs/summary.txt
+          echo "rustc: $(rustc --version)" | tee $summary
+          echo "profile: opt-level=$CARGO_PROFILE_RELEASE_OPT_LEVEL codegen-units=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" | tee -a $summary
+          overall=0
+          for t in \
+            net::send_recv::pidfd::tests::retained_private_errors_and_unwind_keep_the_actual_control_until_drop \
+            net::send_recv::pidfd::tests::retained_private_unwind_with_closed_child_hook_comparator \
+            net::send_recv::pidfd::tests::singleton_std_owned_resources_unwind_without_the_control_parser \
+            net::send_recv::pidfd::tests::singleton_fallible_std_unwind_is_caught_without_any_received_resources \
+            net::send_recv::pidfd::tests::singleton_fallible_unwind_with_closed_child_hook_comparator; do
+            short=${t##*::}
+            for i in 1 2 3; do
+              timeout 600 cargo test --locked --features=all-apis --release --lib -- --exact "$t" --nocapture > logs/$short.$i.log 2>&1
+              rc=$?
+              if grep -q "^test $t ... ok$" logs/$short.$i.log && [ $rc -eq 0 ]; then
+                res=PASS
+              else
+                res=FAIL
+                case $short in retained_*) overall=1 ;; esac
+              fi
+              detail=$(for re in 'failure (None|Some\([A-Za-z]+(\([A-Za-z]+\))?\))' 'signal (None|Some\([0-9]+\))' 'closed metadata \((None|Some\([0-9]+\)), "[a-z_]+"\)' 'capacity overflow' 'memory allocation of [0-9]+ bytes failed'; do grep -o -E "$re" logs/$short.$i.log | head -1; done | paste -sd ' ' -)
+              echo "$res rc=$rc $short #$i $detail" | tee -a $summary
+            done
+          done
+          timeout 1200 cargo test --locked --features=all-apis --release --lib -- --nocapture > logs/full-lib.log 2>&1
+          echo "full lib suite rc=$? $(grep -E '^test result:' logs/full-lib.log | tail -1)" | tee -a $summary
+          grep -E '\.\.\. FAILED$' logs/full-lib.log | tee -a $summary
+          { echo '```'; cat $summary; echo '```'; } >> $GITHUB_STEP_SUMMARY
+          exit $overall
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.rust }}-opt${{ matrix.opt }}-cgu${{ matrix.cgu }}
+          path: logs/
+          retention-days: 14
