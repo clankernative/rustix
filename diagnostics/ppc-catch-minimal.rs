@@ -17,13 +17,12 @@ fn pair() -> (OwnedFd, UnixStream) {
     #[cfg(feature = "rustix-source")]
     {
         use rustix::net::{socketpair, AddressFamily, SocketFlags, SocketType};
-        let (held, peer) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::STREAM,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .unwrap();
+        #[cfg(target_os = "linux")]
+        let flags = SocketFlags::CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = SocketFlags::empty();
+        let (held, peer) =
+            socketpair(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap();
         (held, UnixStream::from(peer))
     }
     #[cfg(not(feature = "rustix-source"))]
