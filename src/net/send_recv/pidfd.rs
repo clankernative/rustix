@@ -1055,6 +1055,26 @@ mod tests {
             "unwrap"
         } else if text.contains("assertion failed") {
             "assertion"
+        // Diagnostic text indicators only. These neither establish an abort
+        // cause nor change the real child status, resource or singleton oracle.
+        // Keep every older category's precedence over these additions.
+        } else if [
+            "free(): double free detected in tcache 2",
+            "free(): invalid pointer",
+            "munmap_chunk(): invalid pointer",
+            "double free or corruption (fasttop)",
+            "double free or corruption (out)",
+            "double free or corruption (!prev)",
+            "malloc(): corrupted top size",
+        ]
+        .iter()
+        .any(|message| text.contains(message))
+        {
+            "allocator_abort_text"
+        } else if text.contains("*** stack smashing detected ***") {
+            "stack_smash_text"
+        } else if text.contains("qemu: uncaught target signal 6 (Aborted) - core dumped") {
+            "qemu_sigabrt_text"
         } else {
             "unknown"
         };
@@ -1277,6 +1297,9 @@ mod tests {
                     "equality",
                     "unwrap",
                     "assertion",
+                    "allocator_abort_text",
+                    "stack_smash_text",
+                    "qemu_sigabrt_text",
                     "unknown",
                 ];
                 let current = priorities.iter().position(|v| *v == self.category).unwrap();
@@ -2846,6 +2869,100 @@ mod tests {
             "Rust cannot catch",
             "Rust panics",
             "thread panicked while",
+            "foreign private text",
+        ] {
+            assert_eq!(
+                retained_child_failure(message.as_bytes()),
+                (None, "unknown")
+            );
+        }
+    }
+
+    #[test]
+    fn abort_text_indicators_are_closed_partial_safe_and_preserve_old_priorities() {
+        // Synthetic diagnostic DATA, not an actual allocator/kernel observation.
+        for (message, expected) in [
+            (
+                "free(): double free detected in tcache 2",
+                "allocator_abort_text",
+            ),
+            ("free(): invalid pointer", "allocator_abort_text"),
+            ("munmap_chunk(): invalid pointer", "allocator_abort_text"),
+            (
+                "double free or corruption (fasttop)",
+                "allocator_abort_text",
+            ),
+            ("double free or corruption (out)", "allocator_abort_text"),
+            ("double free or corruption (!prev)", "allocator_abort_text"),
+            ("malloc(): corrupted top size", "allocator_abort_text"),
+            ("*** stack smashing detected ***", "stack_smash_text"),
+            (
+                "qemu: uncaught target signal 6 (Aborted) - core dumped",
+                "qemu_sigabrt_text",
+            ),
+        ] {
+            let input = format!("foreign private prefix\n{message}\nforeign private suffix");
+            assert_eq!(retained_child_failure(input.as_bytes()), (None, expected));
+            for end in 0..message.len() {
+                assert_eq!(
+                    retained_child_failure(&message.as_bytes()[..end]),
+                    (None, "unknown")
+                );
+            }
+            for (old, category) in [
+                (
+                    "fatal runtime error: failed to initiate panic",
+                    "unwind_setup",
+                ),
+                (
+                    "fatal runtime error: Rust cannot catch foreign exceptions",
+                    "foreign_exception",
+                ),
+                (
+                    "fatal runtime error: Rust panics must be rethrown",
+                    "panic_not_rethrown",
+                ),
+                (
+                    "thread panicked while panicking. aborting.",
+                    "panic_abort_text",
+                ),
+                ("assertion failed: `(left == right)`", "equality"),
+                ("called `Result::unwrap()` on an `Err`", "unwrap"),
+                ("assertion failed", "assertion"),
+            ] {
+                for joined in [format!("{old}\n{message}"), format!("{message}\n{old}")] {
+                    assert_eq!(retained_child_failure(joined.as_bytes()), (None, category));
+                }
+                for reverse in [false, true] {
+                    let mut actual = BoundedChildDiagnostics::new("fixture::case");
+                    let first = if reverse { old } else { message };
+                    let second = if reverse { message } else { old };
+                    // Feed real parser chunks across a partial line, then
+                    // retain the old priority regardless of arrival order.
+                    let cut = first.len() / 2;
+                    actual.feed(true, &first.as_bytes()[..cut]).unwrap();
+                    actual.feed(true, &first.as_bytes()[cut..]).unwrap();
+                    actual.feed(true, b"\n").unwrap();
+                    actual.feed(true, second.as_bytes()).unwrap();
+                    actual.feed(true, b"\n").unwrap();
+                    actual.eof(true).unwrap();
+                    assert_eq!(actual.category, category);
+                    assert_eq!(
+                        actual.stderr.consumed,
+                        (first.len() + second.len() + 2) as u64
+                    );
+                    assert_eq!(actual.stderr.used, 0);
+                    assert!(actual.stderr.bytes.iter().all(|byte| *byte == 0));
+                }
+            }
+        }
+        for message in [
+            "allocator state checked",
+            "malloc()",
+            "double free or corruption",
+            "stack smashing detected",
+            "qemu: uncaught target signal 6",
+            "RUSTIX_CLOSED_CHILD_PANIC expected73",
             "foreign private text",
         ] {
             assert_eq!(
