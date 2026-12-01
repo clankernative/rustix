@@ -80,7 +80,8 @@ jobs:
           ref_cases=['direct_error_shape_result','eight_byte_array_return','four_byte_array_return','generic_error_shape_result','result_u16_return','result_u32_return','result_u8_return','unit_return','unit_return_boxed_with_outer_resources_and_phase','unit_return_noinline_with_outer_resources_and_phase','unit_return_with_outer_resources_and_phase']
           runner=pathlib.Path(os.environ['RUNNER_TOOL_CACHE'])/'qemu/bin/qemu-ppc'
           compiler=subprocess.check_output(['rustup','which','--toolchain',os.environ['TOOLCHAIN'],'rustc'],text=True).strip()
-          buildenv=dict(os.environ);buildenv.update({'CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER':'powerpc-linux-gnu-gcc','CARGO_PROFILE_RELEASE_OPT_LEVEL':os.environ['OPT_LEVEL'],'CARGO_BUILD_JOBS':'2','CARGO_HOME':str(root/'cargo-home'),'CARGO_INCREMENTAL':'0','RUSTFLAGS':'','CARGO_ENCODED_RUSTFLAGS':''})
+          buildenv={'HOME':os.environ['HOME'],'PATH':os.environ['PATH'],'RUSTC':compiler,'CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER':'powerpc-linux-gnu-gcc','CARGO_PROFILE_RELEASE_OPT_LEVEL':os.environ['OPT_LEVEL'],'CARGO_BUILD_JOBS':'2','CARGO_HOME':str(root/'cargo-home'),'CARGO_INCREMENTAL':'0','RUSTFLAGS':'','CARGO_ENCODED_RUSTFLAGS':''}
+          if 'RUSTUP_HOME' in os.environ:buildenv['RUSTUP_HOME']=os.environ['RUSTUP_HOME']
           childenv={'PATH':'/usr/bin:/bin','RUST_BACKTRACE':'full'}
           records=[];frames=[];binaries=[];build_inputs=[];parent_failure=None
           profile={'optimization':os.environ['OPT_LEVEL'],'debug_assertions':False,'overflow_checks':False,'codegen_units':1,'panic':'unwind','debug_info':0,'lto':False,'incremental':False}
