@@ -1,3 +1,11 @@
+net::send_recv::pidfd::tests::bounded_diagnostic_dual_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_exit_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_flood_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_ledger_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_park_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_quiet_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_stdin_child: test
+net::send_recv::pidfd::tests::bounded_diagnostic_unsupported_child: test
 net::send_recv::pidfd::tests::descriptor_zero_child: test
 net::send_recv::pidfd::tests::kernel_cleanup_child: test
 net::send_recv::pidfd::tests::rights::descriptor_zero_rights_child: test
