@@ -41,8 +41,22 @@ fn pgrp_pseudoterminal() {
     // FreeBSD's `tcgetpgrp` returns 100000 here, or presumably some other
     // number if that number is already taken, which is documented behavior,
     // but impossible to test for reliably.
-    #[cfg(not(linux_kernel))]
+    #[cfg(not(any(linux_kernel, apple)))]
     assert!(matches!(tcgetpgrp(&pty), Ok(_)));
+
+    // Darwin may also report no foreground group. Require the typed refusal
+    // for zero, or the exact real positive group, never an invalid Pid.
+    #[cfg(apple)]
+    {
+        use rustix::fd::AsRawFd;
+        let raw = unsafe { libc::tcgetpgrp(pty.as_raw_fd()) };
+        assert!(raw >= 0);
+        let expected = match Pid::from_raw(raw) {
+            Some(pid) => Ok(pid),
+            None => Err(rustix::io::Errno::OPNOTSUPP),
+        };
+        assert_eq!(tcgetpgrp(&pty), expected);
+    }
 
     // We shouldn't be able to set the process group to [`Pid::INIT`].
     match tcsetpgrp(&pty, rustix::termios::Pid::INIT).unwrap_err() {

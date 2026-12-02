@@ -15,6 +15,42 @@
   </p>
 </div>
 
+## Clanker Native fork support
+
+This fork supports the exact targets and pinned compiler used by
+[clankernative/platform](https://github.com/clankernative/platform/tree/9aee8782b23c9699fa648900b60acec6fe095af7),
+as recorded for the user-approved scope on December 1, 2026:
+
+| Target | Use | Supported backends |
+| --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | Linux build, CI and deployment | `linux_raw` and `libc` |
+| `aarch64-unknown-linux-gnu` | Native ARM Linux build and deployment | `linux_raw` and `libc` |
+| `aarch64-apple-darwin` | Apple Silicon development and compatibility | `libc` |
+
+The supported compiler is **Rust 1.100.0**, pinned in `rust-toolchain.toml`.
+The source of this contract is platform's `rust-toolchain.toml`,
+`MODULE.bazel` (`versions`, `supported_platform_triples` and host checksums),
+`toolchain.json`, `toolchains/linux-{x86_64,aarch64}.json`, and
+`crates/xtask/src/{native_toolchain,linux_qualification}.rs`.
+The latter admits only native Linux arm64/amd64 qualification.
+
+CI runs debug and release suites natively for every listed target/backend,
+checks the actual compiler host and selected backend, and checks formatting
+and no-default-feature configurations. Linux-only PIDFD receiver APIs require
+an actually capable Linux kernel; their absence on macOS is not a receiver pass.
+Receiver kernel qualification separately requires real outcomes on both Linux
+architectures and both backends, not emulation or an unsupported-result skip.
+
+Other architectures/OSes (including PowerPC, Intel macOS, musl, Windows and
+Wasm), nightly and older compiler versions are **outside this fork's supported
+contract**. Inherited source may still contain their implementations, but this
+fork makes no build, runtime or MSRV claim for them. Upstream's broader target
+and downstream-project CI matrices are removed; those unrelated projects are
+not consumers of this platform fork. This decision does not explain or repair
+historical unsupported-target failures, change receiver assertions, select a
+platform dependency revision, or authorize a native accepting supplier.
+Any platform target/compiler change requires an explicit fork contract/CI update.
+
 `rustix` provides efficient memory-safe and [I/O-safe] wrappers to POSIX-like,
 Unix-like, Linux, and Winsock syscall-like APIs, with configurable backends. It
 uses Rust references, slices, and return values instead of raw pointers, and
@@ -31,9 +67,8 @@ more portable APIs built on this functionality, see the [`cap-std`], [`memfd`],
 
 `rustix` currently has two backends available:
 
- * linux_raw, which uses raw Linux system calls and vDSO calls, and is
-   supported on Linux on x86-64, x86, aarch64, riscv64gc, powerpc64le,
-   arm (v5 onwards), mipsel, and mips64el, with stable, nightly, and 1.65 Rust.
+ * linux_raw, which uses raw Linux system calls and vDSO calls. This fork
+   supports it on the two GNU Linux targets in the table above, with Rust 1.100.0.
     - By being implemented entirely in Rust, avoiding `libc`, `errno`, and pthread
       cancellation, and employing some specialized optimizations, most functions
       compile down to very efficient code, which can often be fully inlined into
@@ -157,22 +192,20 @@ safety types rather than `RawFd`, and the flags parameters to functions such as
 
 ## Minimum Supported Rust Version
 
-This crate has a Minimum Supported Rust Version (MSRV) of [Rust 1.65].
-
-The current policy is that the minimum Rust version required to use this crate
-may be increased in minor releases.
+This fork supports the platform-pinned Rust **1.100.0** on the three targets
+listed above. `Cargo.toml` records the corresponding compiler minimum; older
+compilers and floating stable/nightly toolchains are not qualification targets.
 
 ## Minimum Linux Version
 
 On Linux platforms, rustix requires at least Linux 3.2. This is at most the
 oldest Linux version supported by:
  - [any current Rust target], or
- - [kernel.org] at the time of rustix's [MSRV] release.
+ - [kernel.org] at the time of upstream rustix's minimum compiler release.
 The specifics of this policy may change in the future, but we intend it to
 always reflect “very old” Linux versions.
 
 [MSRV]: #minimum-supported-rust-version
-[Rust 1.65]: https://blog.rust-lang.org/2022/11/03/Rust-1.65.0/
 [any current Rust target]: https://doc.rust-lang.org/nightly/rustc/platform-support.html
 [kernel.org]: https://www.kernel.org/releases.html
 [Windows Sockets 2]: https://learn.microsoft.com/en-us/windows/win32/winsock/windows-sockets-start-page-2

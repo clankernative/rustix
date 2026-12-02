@@ -74,14 +74,73 @@ fn test_child_subreaper() {
     dbg!(child_subreaper().unwrap());
 }
 
+#[derive(Debug)]
+enum SpeculationObservation {
+    Reported(Option<SpeculationFeatureState>),
+    FeatureUnavailable,
+}
+
+fn speculation_observation(
+    result: rustix::io::Result<Option<SpeculationFeatureState>>,
+) -> rustix::io::Result<SpeculationObservation> {
+    match result {
+        Ok(state) => Ok(SpeculationObservation::Reported(state)),
+        // PR_GET_SPECULATION_CTRL documents ENODEV for an unsupported CPU
+        // feature, including on a supported architecture. Every other error
+        // still fails. This is not a substitute for a required PIDFD outcome.
+        // https://www.kernel.org/doc/html/latest/userspace-api/spec_ctrl.html
+        Err(rustix::io::Errno::NODEV) => Ok(SpeculationObservation::FeatureUnavailable),
+        Err(error) => Err(error),
+    }
+}
+
 #[test]
 fn test_speculative_feature_state() {
-    dbg!(speculative_feature_state(SpeculationFeature::SpeculativeStoreBypass).unwrap());
-    dbg!(speculative_feature_state(SpeculationFeature::IndirectBranchSpeculation).unwrap());
-    dbg!(
-        speculative_feature_state(SpeculationFeature::FlushL1DCacheOnContextSwitchOutOfTask)
-            .unwrap()
-    );
+    for feature in [
+        SpeculationFeature::SpeculativeStoreBypass,
+        SpeculationFeature::IndirectBranchSpeculation,
+        SpeculationFeature::FlushL1DCacheOnContextSwitchOutOfTask,
+    ] {
+        match speculation_observation(speculative_feature_state(feature)).unwrap() {
+            SpeculationObservation::Reported(state) => {
+                eprintln!("RUSTIX_SPECULATION_FEATURE {feature:?} reported {state:?}");
+            }
+            SpeculationObservation::FeatureUnavailable => {
+                eprintln!("RUSTIX_SPECULATION_FEATURE {feature:?} ENODEV");
+            }
+        }
+    }
+}
+
+#[test]
+fn speculation_observation_accepts_only_the_documented_optional_feature_error() {
+    assert!(matches!(
+        speculation_observation(Ok(None)),
+        Ok(SpeculationObservation::Reported(None))
+    ));
+    for expected in [
+        SpeculationFeatureState::empty(),
+        SpeculationFeatureState::PRCTL | SpeculationFeatureState::ENABLE,
+    ] {
+        match speculation_observation(Ok(Some(expected))).unwrap() {
+            SpeculationObservation::Reported(Some(actual)) => assert_eq!(actual, expected),
+            other => panic!("successful feature observation changed: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        speculation_observation(Err(rustix::io::Errno::NODEV)),
+        Ok(SpeculationObservation::FeatureUnavailable)
+    ));
+    for error in [
+        rustix::io::Errno::INVAL,
+        rustix::io::Errno::PERM,
+        rustix::io::Errno::INTR,
+        rustix::io::Errno::NOSYS,
+        rustix::io::Errno::IO,
+        rustix::io::Errno::OPNOTSUPP,
+    ] {
+        assert_eq!(speculation_observation(Err(error)).unwrap_err(), error);
+    }
 }
 
 #[cfg(feature = "thread")]

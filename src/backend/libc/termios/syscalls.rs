@@ -167,10 +167,10 @@ pub(crate) fn tcgetpgrp(fd: BorrowedFd<'_>) -> io::Result<Pid> {
     unsafe {
         let pid = ret_pid_t(c::tcgetpgrp(borrowed_fd(fd)))?;
 
-        // This doesn't appear to be documented, but on Linux, it appears
-        // `tcsetpgrp` can succeed and set the pid to 0 if we pass it a
-        // pseudo-terminal device fd. For now, translate it into `OPNOTSUPP`.
-        #[cfg(linux_kernel)]
+        // A pseudo-terminal without a foreground process group can report
+        // zero on Linux and Apple platforms. Zero cannot construct a Pid;
+        // preserve the existing Linux refusal on Apple platforms too.
+        #[cfg(any(linux_kernel, apple))]
         if pid == 0 {
             return Err(io::Errno::OPNOTSUPP);
         }

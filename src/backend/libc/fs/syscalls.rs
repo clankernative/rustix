@@ -61,6 +61,8 @@ use crate::fs::Timestamps;
 )))]
 use crate::fs::{Dev, FileType};
 use crate::fs::{Mode, OFlags, SeekFrom, Stat};
+#[cfg(linux_kernel)]
+use crate::fs::{ResolveFlags, Statx, StatxFlags};
 #[cfg(not(target_os = "wasi"))]
 use crate::fs::{StatVfs, StatVfsMountFlags};
 use crate::io;
@@ -90,11 +92,6 @@ use {
 use {crate::fs::Advice, core::num::NonZeroU64};
 #[cfg(any(apple, linux_kernel, target_os = "hurd"))]
 use {crate::fs::XattrFlags, core::mem::size_of, core::ptr::null_mut};
-#[cfg(linux_kernel)]
-use {
-    crate::fs::{ResolveFlags, Statx, StatxFlags, CWD},
-    core::ptr::null,
-};
 
 #[cfg(all(target_env = "gnu", fix_y2038))]
 weak!(fn __utimensat64(c::c_int, *const ffi::c_char, *const LibcTimespec, c::c_int) -> c::c_int);
@@ -116,7 +113,7 @@ fn open_via_syscall(path: &CStr, oflags: OFlags, mode: Mode) -> io::Result<Owned
         target_arch = "loongarch64"
     ))]
     {
-        openat_via_syscall(CWD, path, oflags, mode)
+        openat_via_syscall(crate::fs::CWD, path, oflags, mode)
     }
 
     // Use the `open` syscall.
@@ -654,9 +651,14 @@ pub(crate) fn stat(path: &CStr) -> io::Result<Stat> {
         )
     ))]
     {
-        match crate::fs::statx(CWD, path, AtFlags::empty(), StatxFlags::BASIC_STATS) {
+        match crate::fs::statx(
+            crate::fs::CWD,
+            path,
+            AtFlags::empty(),
+            StatxFlags::BASIC_STATS,
+        ) {
             Ok(x) => statx_to_stat(x),
-            Err(io::Errno::NOSYS) => statat_old(CWD, path, AtFlags::empty()),
+            Err(io::Errno::NOSYS) => statat_old(crate::fs::CWD, path, AtFlags::empty()),
             Err(err) => Err(err),
         }
     }
@@ -696,13 +698,13 @@ pub(crate) fn lstat(path: &CStr) -> io::Result<Stat> {
     ))]
     {
         match crate::fs::statx(
-            CWD,
+            crate::fs::CWD,
             path,
             AtFlags::SYMLINK_NOFOLLOW,
             StatxFlags::BASIC_STATS,
         ) {
             Ok(x) => statx_to_stat(x),
-            Err(io::Errno::NOSYS) => statat_old(CWD, path, AtFlags::SYMLINK_NOFOLLOW),
+            Err(io::Errno::NOSYS) => statat_old(crate::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW),
             Err(err) => Err(err),
         }
     }
@@ -2110,7 +2112,13 @@ pub(crate) fn is_statx_available() -> bool {
         // Call `statx` with null pointers so that if it fails for any reason
         // other than `EFAULT`, we know it's not supported.
         matches!(
-            ret(sys::statx(CWD, null(), 0, 0, null_mut())),
+            ret(sys::statx(
+                crate::fs::CWD,
+                core::ptr::null(),
+                0,
+                0,
+                null_mut()
+            )),
             Err(io::Errno::FAULT)
         )
     }
