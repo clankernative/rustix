@@ -55,10 +55,10 @@ pub fn tcgetwinsize<Fd: AsFd>(fd: Fd) -> io::Result<Winsize> {
 ///
 /// Also known as the `TIOCGPGRP` operation with `ioctl`.
 ///
-/// On Linux, if `fd` is a pseudo-terminal, the underlying system call here can
-/// return a pid of 0, which rustix's `Pid` type doesn't support. So rustix
-/// instead handles this case by failing with [`io::Errno::OPNOTSUPP`] if the
-/// pid is 0.
+/// On Linux and Apple platforms, if `fd` is a pseudo-terminal without a
+/// foreground process group, the underlying system call can return a pid of
+/// 0, which rustix's `Pid` type doesn't support. Rustix handles this case by
+/// failing with [`io::Errno::OPNOTSUPP`] instead of constructing an invalid pid.
 ///
 /// # References
 ///  - [POSIX]

@@ -101,5 +101,9 @@ jobs:
           cargo +1.100.0 check --locked --lib --no-default-features --features "$features" --target '${{ matrix.target }}'
           cargo +1.100.0 check --locked --lib --no-default-features --features "${features:+$features,}all-apis" --target '${{ matrix.target }}'
           cargo +1.100.0 check --locked --lib --no-default-features --features "${features:+$features,}all-apis,alloc" --target '${{ matrix.target }}'
+          cargo +1.100.0 check --locked --lib --no-default-features --features "${features:+$features,}time" --target '${{ matrix.target }}'
+          if test '${{ runner.os }}' = Linux; then
+            cargo +1.100.0 check --locked --lib --features '${{ matrix.features }},linux_latest' --target '${{ matrix.target }}'
+          fi
       - name: Run the complete native workspace suite
         run: cargo +1.100.0 test --locked --workspace --profile '${{ matrix.profile }}' --target '${{ matrix.target }}' --features '${{ matrix.features }}'
