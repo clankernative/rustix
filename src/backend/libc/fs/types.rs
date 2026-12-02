@@ -625,6 +625,8 @@ impl FileType {
     }
 
     /// Construct a `FileType` from the `d_type` field of a `c::dirent`.
+    // Allocating Dir entries and Linux RawDir are its only callers.
+    #[cfg(any(feature = "alloc", linux_kernel))]
     #[cfg(not(any(
         solarish,
         target_os = "aix",
