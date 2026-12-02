@@ -164,7 +164,16 @@ pub fn recv_pidfd_packet<Fd: AsFd>(
     {
         return Err(RecvPidfdError::SocketProfile);
     }
-    if !payload.iter().any(|slice| slice.len() != 0) {
+    if !payload.iter().any(|slice| {
+        #[cfg(feature = "std")]
+        {
+            slice.len() != 0
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            slice.as_slice().len() != 0
+        }
+    }) {
         return Err(RecvPidfdError::EmptyPayloadBuffer);
     }
     let mut control = KernelPidfdControl::new();
@@ -206,7 +215,16 @@ pub fn recv_pidfd_rights_packet<Fd: AsFd>(
     {
         return Err(RecvPidfdError::SocketProfile);
     }
-    if !payload.iter().any(|slice| slice.len() != 0) {
+    if !payload.iter().any(|slice| {
+        #[cfg(feature = "std")]
+        {
+            slice.len() != 0
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            slice.as_slice().len() != 0
+        }
+    }) {
         return Err(RecvPidfdError::EmptyPayloadBuffer);
     }
     let mut control = KernelPidfdControl::new();
