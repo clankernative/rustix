@@ -1094,11 +1094,16 @@ mod tests {
 
     #[test]
     fn actual_unexpected_rights_and_payload_truncation_close_received_rights() {
-        let case = "actual_unexpected_rights_and_payload_truncation_close_received_rights";
-        let Some(probe) = sockets_for_case(case) else {
-            return;
-        };
-        drop(probe);
+        kernel_fixture(
+            "actual_unexpected_rights_and_payload_truncation_close_received_rights",
+            "net::send_recv::pidfd::tests::kernel_cleanup_child",
+            "RUSTIX_PIDFD_KERNEL_CLEANUP_CHILD",
+        );
+    }
+
+    fn unexpected_rights_and_payload_truncation_cleanup_once() {
+        // Keep the immediate EOF oracle isolated from other tests' fork/exec
+        // intervals, which can temporarily retain even CLOEXEC descriptors.
         for payload in [&b"x"[..], &b"too-long"[..]] {
             let (sender, receiver) = sockets().expect("SO_PASSPIDFD support changed after probe");
             let (rights, peer) = endpoint();
@@ -1108,7 +1113,6 @@ mod tests {
             assert!(recv_pidfd_packet(&receiver, &mut [IoSliceMut::new(&mut byte)]).is_err());
             closed(peer);
         }
-        kernel_outcome(case, "PASS");
     }
 
     #[test]
@@ -1431,10 +1435,12 @@ mod tests {
         // when supported. Synthetic-only coverage also runs independently.
         synthetic_failure_controls_once();
         actual_borrowed_socket_and_packet_cleanup_once();
+        unexpected_rights_and_payload_truncation_cleanup_once();
         let before = census();
         for _ in 0..64 {
             synthetic_failure_controls_once();
             actual_borrowed_socket_and_packet_cleanup_once();
+            unexpected_rights_and_payload_truncation_cleanup_once();
         }
         assert_eq!(
             census(),
