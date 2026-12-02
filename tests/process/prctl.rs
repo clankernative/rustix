@@ -118,6 +118,15 @@ fn speculation_observation_accepts_only_the_documented_optional_feature_error() 
         speculation_observation(Ok(None)),
         Ok(SpeculationObservation::Reported(None))
     ));
+    for expected in [
+        SpeculationFeatureState::empty(),
+        SpeculationFeatureState::PRCTL | SpeculationFeatureState::ENABLE,
+    ] {
+        match speculation_observation(Ok(Some(expected))).unwrap() {
+            SpeculationObservation::Reported(Some(actual)) => assert_eq!(actual, expected),
+            other => panic!("successful feature observation changed: {other:?}"),
+        }
+    }
     assert!(matches!(
         speculation_observation(Err(rustix::io::Errno::NODEV)),
         Ok(SpeculationObservation::FeatureUnavailable)
